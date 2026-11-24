@@ -4,9 +4,13 @@ net::TCPServer::TCPServer(std::string ip, uint16_t port, uint32_t authentication
 	: m_authenticationMessageMaxBodySize(authenticationMessageMaxSize)
 {
 	boost::system::error_code ec;
-	m_acceptor = std::make_unique<tcp::acceptor>(m_context, tcp::endpoint(boost::asio::ip::make_address(ip, ec), port));
+	const auto address = boost::asio::ip::make_address(ip, ec);
+	// On failure make_address returns the unspecified address (0.0.0.0) which would silently listen on all interfaces
 	if (ec)
-		std::cout << "Error creating acceptor: " << std::endl << ec.message() << std::endl;
+		throw std::invalid_argument("Invalid ip address (" + ip + ") error: " + ec.message());
+
+	// Throws boost::system::system_error if the endpoint can't be opened / bound (e.g. port already in use)
+	m_acceptor = std::make_unique<tcp::acceptor>(m_context, tcp::endpoint(address, port));
 
 	acceptConnection();
 }
@@ -67,7 +71,7 @@ void net::TCPServer::sendMessage(std::shared_ptr<Message> message)
 
 void net::TCPServer::broadcastMessage(std::shared_ptr<Message> message, std::initializer_list<uint32_t> ignoreIDs)
 {
-	boost::asio::post(m_context, [this, ignoreIDs, message]()
+	boost::asio::post(m_context, [this, ignoreIDs = std::vector<uint32_t>(ignoreIDs), message]()
 	{
 		for (auto& [id, session] : m_sessions)
 		{
