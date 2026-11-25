@@ -30,3 +30,9 @@ target_link_libraries(Networking PUBLIC Boost::headers OpenSSL::SSL OpenSSL::Cry
 if(WIN32)
 	target_link_libraries(Networking PUBLIC crypt32 ws2_32)
 endif()
+
+option(NETWORKING_BUILD_EXAMPLES "Build Networking example/test executables" OFF)
+if(NETWORKING_BUILD_EXAMPLES)
+	add_executable(EchoTest "examples/EchoTest/main.cpp")
+	target_link_libraries(EchoTest PRIVATE Networking)
+endif()
