@@ -2,10 +2,12 @@
 
 using namespace net;
 
-net::TCPClient::TCPClient(std::string ipAddress, uint16_t port)
+net::TCPClient::TCPClient(std::string ipAddress, uint16_t port, std::optional<TLSClientConfig> tlsConfig)
 	: m_ip(std::move(ipAddress))
 	, m_port(port)
 {
+	if (tlsConfig)
+		m_sslContext = createClientSSLContext(*tlsConfig);
 }
 
 net::TCPClient::~TCPClient()
@@ -26,6 +28,11 @@ void net::TCPClient::stop()
 {
 	std::scoped_lock lock(m_lifecycleMutex);
 	stopImpl();
+}
+
+bool net::TCPClient::isTLSEnabled() const
+{
+	return m_sslContext != nullptr;
 }
 
 void net::TCPClient::stopImpl()

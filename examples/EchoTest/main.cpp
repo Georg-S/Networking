@@ -98,6 +98,35 @@ namespace
 		std::cout << "[PASS] testInvalidServerIpThrows\n";
 	}
 
+	void testMissingTLSFilesThrow()
+	{
+		bool serverThrew = false;
+		try
+		{
+			net::TLSServerConfig cfg{ "nonexistent_server.crt", "nonexistent_server.key" };
+			net::TCPServer tlsServer("127.0.0.1", kTestPort, 1024, cfg);
+		}
+		catch (const std::runtime_error& ex)
+		{
+			serverThrew = std::string(ex.what()).find("nonexistent_server.crt") != std::string::npos;
+		}
+		require(serverThrew, "TCPServer with missing TLS cert should throw runtime_error naming the path");
+
+		bool clientThrew = false;
+		try
+		{
+			net::TLSClientConfig cfg{ "nonexistent_ca.crt" };
+			net::TCPClient tlsClient("127.0.0.1", kTestPort, cfg);
+		}
+		catch (const std::runtime_error& ex)
+		{
+			clientThrew = std::string(ex.what()).find("nonexistent_ca.crt") != std::string::npos;
+		}
+		require(clientThrew, "TCPClient with missing TLS CA should throw runtime_error naming the path");
+
+		std::cout << "[PASS] testMissingTLSFilesThrow\n";
+	}
+
 	void testPlainTcpEchoBroadcastAndReconnect()
 	{
 		net::TCPServer server("127.0.0.1", kTestPort, 1024);
@@ -207,6 +236,7 @@ int main()
 	try
 	{
 		testInvalidServerIpThrows();
+		testMissingTLSFilesThrow();
 		testPlainTcpEchoBroadcastAndReconnect();
 		std::cout << "All EchoTest checks passed.\n";
 		return 0;

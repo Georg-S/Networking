@@ -10,6 +10,7 @@
 
 #include "Message.hpp"
 #include "Utility.hpp"
+#include "TLSConfig.hpp"
 
 namespace net
 {
@@ -18,12 +19,13 @@ namespace net
 	class TCPServer
 	{
 	public:
-		TCPServer(std::string ip, uint16_t port, uint32_t authenticationMessageMaxSize);
+		TCPServer(std::string ip, uint16_t port, uint32_t authenticationMessageMaxSize, std::optional<TLSServerConfig> tlsConfig = std::nullopt);
 		TCPServer(const TCPServer&) = delete;
 		TCPServer& operator=(const TCPServer&) = delete;
 		virtual ~TCPServer();
 		void start();
 		void stop();
+		bool isTLSEnabled() const;
 		/// Set the maximum allowed connections / client, nullopt = no limit
 		void setMaxAllowedConnections(std::optional<uint32_t> maxAllowedConnections);
 		size_t getCountOfConnectedClients() const;
@@ -47,6 +49,7 @@ namespace net
 		// Synchronizes start() / stop() so that the io thread can only be joined once
 		std::mutex m_lifecycleMutex;
 		boost::asio::io_context m_context;
+		std::unique_ptr<boost::asio::ssl::context> m_sslContext;
 		std::map<uint32_t, std::shared_ptr<ServerSession>> m_sessions;
 		std::unique_ptr<tcp::acceptor> m_acceptor;
 		std::thread m_thread;

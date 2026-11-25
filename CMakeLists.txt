@@ -7,12 +7,14 @@ set(HEADERS
 	"include/Message.hpp"
 	"include/Utility.hpp"
 	"include/ThreadSafeQueue.hpp"
+	"include/TLSConfig.hpp"
 	)
 
 set(SOURCES 
 	"src/TCPServer.cpp"
 	"src/TCPClient.cpp"
 	"src/Utility.cpp"
+	"src/TLSConfig.cpp"
 	)
 
 if (MSVC)

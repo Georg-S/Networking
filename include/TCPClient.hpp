@@ -5,6 +5,7 @@
 #include <iostream>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <boost/asio.hpp>
 #include <boost/asio/ts/buffer.hpp>
 #include <boost/asio/ts/internet.hpp>
@@ -12,6 +13,7 @@
 #include "ThreadSafeQueue.hpp"
 #include "Utility.hpp"
 #include "Message.hpp"
+#include "TLSConfig.hpp"
 
 namespace net
 {
@@ -20,7 +22,7 @@ namespace net
 	class TCPClient
 	{
 	public:
-		TCPClient(std::string ipAddress, uint16_t port);
+		TCPClient(std::string ipAddress, uint16_t port, std::optional<TLSClientConfig> tlsConfig = std::nullopt);
 		TCPClient(const TCPClient&) = delete;
 		TCPClient& operator=(const TCPClient&) = delete;
 		virtual ~TCPClient();
@@ -28,6 +30,7 @@ namespace net
 		// can be called again to reconnect when the connection was lost
 		void connectToServer(); 
 		void stop();
+		bool isTLSEnabled() const;
 		size_t getMessageCount() const;
 		std::shared_ptr<Message> getFirstMessage();
 		std::shared_ptr<Message> getAndRemoveFirstMessage();
@@ -51,6 +54,7 @@ namespace net
 		std::thread m_thread;
 		uint16_t m_port;
 		boost::asio::io_context m_context;
+		std::unique_ptr<boost::asio::ssl::context> m_sslContext;
 		mutable std::mutex m_sessionMutex;
 		// Synchronizes connectToServer() / stop() so that the io thread can only be joined once
 		std::mutex m_lifecycleMutex;

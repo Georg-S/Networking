@@ -1,8 +1,11 @@
 #include "TCPServer.hpp"
 
-net::TCPServer::TCPServer(std::string ip, uint16_t port, uint32_t authenticationMessageMaxSize)
+net::TCPServer::TCPServer(std::string ip, uint16_t port, uint32_t authenticationMessageMaxSize, std::optional<TLSServerConfig> tlsConfig)
 	: m_authenticationMessageMaxBodySize(authenticationMessageMaxSize)
 {
+	if (tlsConfig)
+		m_sslContext = createServerSSLContext(*tlsConfig);
+
 	boost::system::error_code ec;
 	const auto address = boost::asio::ip::make_address(ip, ec);
 	// On failure make_address returns the unspecified address (0.0.0.0) which would silently listen on all interfaces
@@ -43,6 +46,11 @@ void net::TCPServer::stop()
 	}
 
 	std::cout << "Server stopped" << std::endl;
+}
+
+bool net::TCPServer::isTLSEnabled() const
+{
+	return m_sslContext != nullptr;
 }
 
 void net::TCPServer::setMaxAllowedConnections(std::optional<uint32_t> maxAllowedConnections)
