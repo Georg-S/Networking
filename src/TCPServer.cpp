@@ -147,7 +147,7 @@ void net::TCPServer::sendMessage()
 
 void net::TCPServer::sendMessage(std::shared_ptr<Message> message, std::shared_ptr<ServerSession> session)
 {
-	boost::asio::async_write(*session->m_socket, boost::asio::buffer(message->getMessageStart(), message->messageSize()),
+	session->asyncWrite(boost::asio::buffer(message->getMessageStart(), message->messageSize()),
 		[this, session](boost::system::error_code ec, std::size_t bytesWritten)
 	{
 		if (ec)
@@ -167,8 +167,6 @@ void net::TCPServer::acceptConnection()
 	m_acceptor->async_accept(
 		[this](boost::system::error_code ec, tcp::socket socket)
 	{
-		std::shared_ptr<tcp::socket> socketPtr = std::make_shared<tcp::socket>(std::move(socket));
-
 		if (ec)
 		{
 			std::cout << "Connection failed with error code: " << std::endl << ec.message() << std::endl;
@@ -180,15 +178,16 @@ void net::TCPServer::acceptConnection()
 		if (m_maxAllowedConnections && (m_sessions.size() >= *m_maxAllowedConnections))
 		{
 			std::cout << "Connection denied, because maximum size of allowed clients is reached" << std::endl;
-			socketPtr->close();
+			boost::system::error_code closeEc;
+			socket.close(closeEc);
 			acceptConnection(); // Still allow further connections, because a client might disconnect and someone else can take its place
 			return;
 		}
 
 		std::cout << m_sessionId << " connected to server" << std::endl;
 		boost::system::error_code keepaliveEc;
-		socketPtr->set_option(boost::asio::socket_base::keep_alive(true), keepaliveEc);
-		auto newSession = std::make_shared<ServerSession>(socketPtr, m_sessionId);
+		socket.set_option(boost::asio::socket_base::keep_alive(true), keepaliveEc);
+		auto newSession = std::make_shared<ServerSession>(std::move(socket), m_sessionId);
 		m_sessions[m_sessionId] = newSession;
 		readHeader(newSession);
 
@@ -212,7 +211,7 @@ void net::TCPServer::acceptConnection()
 void net::TCPServer::readHeader(std::shared_ptr<ServerSession> session)
 {
 	auto currentMessage = std::make_shared<ServerMessage>();
-	boost::asio::async_read(*session->m_socket, boost::asio::buffer(&currentMessage->header, Message::headerSize()),
+	session->asyncRead(boost::asio::buffer(&currentMessage->header, Message::headerSize()),
 		[this, session, currentMessage](boost::system::error_code ec, size_t bytesRead)
 	{
 		if (ec)
@@ -241,7 +240,7 @@ void net::TCPServer::readHeader(std::shared_ptr<ServerSession> session)
 
 void net::TCPServer::readBody(std::shared_ptr<ServerSession> session, std::shared_ptr<ServerMessage> unfinishedMessage)
 {
-	boost::asio::async_read(*session->m_socket, boost::asio::buffer(unfinishedMessage->getBodyStart(), unfinishedMessage->bodySize()),
+	session->asyncRead(boost::asio::buffer(unfinishedMessage->getBodyStart(), unfinishedMessage->bodySize()),
 		[this, session, unfinishedMessage](boost::system::error_code ec, size_t bytesRead)
 	{
 		if (ec)

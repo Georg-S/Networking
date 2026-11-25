@@ -82,32 +82,23 @@ bool net::TCPClient::isConnected() const
 void net::TCPClient::connect()
 {
 	boost::system::error_code ec;
-	auto socket = std::make_shared<tcp::socket>(m_context);
-	{
-		std::scoped_lock lock(m_sessionMutex);
-		m_socket = socket;
-	}
+	auto session = std::make_shared<Session>(tcp::socket(m_context));
 	auto resolver = tcp::resolver(m_context);
 	auto endPoints = resolver.resolve(m_ip, std::to_string(m_port), ec);
 	if (ec)
 		throw std::runtime_error("Unable to resolve ip(" + m_ip + ") error: " + std::string(ec.message()));
 
-	connectTo(endPoints);
+	connectTo(endPoints, std::move(session));
 }
 
-void net::TCPClient::connectTo(const tcp::resolver::results_type& endpoints)
+void net::TCPClient::connectTo(const tcp::resolver::results_type& endpoints, std::shared_ptr<Session> session)
 {
-	std::shared_ptr<tcp::socket> socket;
-	{
-		std::scoped_lock lock(m_sessionMutex);
-		socket = m_socket;
-	}
-	if (!socket)
+	if (!session)
 		return;
 
 	const auto connectionID = m_connectionID;
-	boost::asio::async_connect(*socket, endpoints,
-		[this, socket, connectionID](boost::system::error_code ec, tcp::endpoint tcpEndpoint) mutable
+	boost::asio::async_connect(session->lowestLayer(), endpoints,
+		[this, session, connectionID](boost::system::error_code ec, tcp::endpoint tcpEndpoint) mutable
 		{
 			if (!isCurrentConnectionID(connectionID))
 				return; // Stale completion from a previous connection
@@ -120,13 +111,12 @@ void net::TCPClient::connectTo(const tcp::resolver::results_type& endpoints)
 
 			std::cout << "Connected to server" << std::endl;
 			boost::system::error_code keepaliveEc;
-			socket->set_option(boost::asio::socket_base::keep_alive(true), keepaliveEc);
-			pushSystemMessage(NEW_CONNECTION);
-			auto session = std::make_shared<Session>(socket);
+			session->lowestLayer().set_option(boost::asio::socket_base::keep_alive(true), keepaliveEc);
 			{
 				std::scoped_lock lock(m_sessionMutex);
 				m_session = session;
 			}
+			pushSystemMessage(NEW_CONNECTION);
 			readHeader(session);
 		});
 }
@@ -140,14 +130,13 @@ void net::TCPClient::disconnect()
 		pushSystemMessage(CONNECTION_CLOSED);
 	}
 	m_session = nullptr;
-	m_socket = nullptr;
 }
 
 void net::TCPClient::readHeader(std::shared_ptr<Session> session)
 {
 	auto currentMessage = std::make_shared<Message>();
 	const uint64_t connectionID = m_connectionID;
-	boost::asio::async_read(*session->m_socket, boost::asio::buffer(&currentMessage->header, Message::headerSize()),
+	session->asyncRead(boost::asio::buffer(&currentMessage->header, Message::headerSize()),
 		[this, session, currentMessage, connectionID](boost::system::error_code ec, size_t bytesRead)
 		{
 			if (!isCurrentConnectionID(connectionID))
@@ -168,7 +157,7 @@ void net::TCPClient::readHeader(std::shared_ptr<Session> session)
 void net::TCPClient::readBody(std::shared_ptr<Session> session, std::shared_ptr<Message> unfinishedMessage)
 {
 	const uint64_t connectionID = m_connectionID;
-	boost::asio::async_read(*session->m_socket, boost::asio::buffer(unfinishedMessage->getBodyStart(), unfinishedMessage->bodySize()),
+	session->asyncRead(boost::asio::buffer(unfinishedMessage->getBodyStart(), unfinishedMessage->bodySize()),
 		[this, session, unfinishedMessage, connectionID](boost::system::error_code ec, size_t bytesRead)
 		{
 			if (!isCurrentConnectionID(connectionID))
@@ -188,18 +177,18 @@ void net::TCPClient::sendMessage()
 {
 	auto message = m_outMessages.front();
 
-	std::shared_ptr<tcp::socket> socket;
+	std::shared_ptr<Session> session;
 	uint64_t connectionID = 0;
 	{
 		std::scoped_lock lock(m_sessionMutex);
 		if (m_writeInFlight)
 			return; // The queue front is already being written, its completion handler continues the queue
-		socket = m_socket;
+		session = m_session;
 		connectionID = m_connectionID;
-		if (socket && message)
+		if (session && message)
 			m_writeInFlight = true;
 	}
-	if (!socket)
+	if (!session)
 	{
 		m_outMessages.clear();
 		return;
@@ -207,8 +196,8 @@ void net::TCPClient::sendMessage()
 	if (!message)
 		return; // Can happen when a stale posted invocation runs after stopImpl() cleared the queue
 
-	boost::asio::async_write(*socket, boost::asio::buffer(message->getMessageStart(), message->messageSize()),
-		[this, socket, message, connectionID](boost::system::error_code ec, std::size_t bytesWritten)
+	session->asyncWrite(boost::asio::buffer(message->getMessageStart(), message->messageSize()),
+		[this, session, message, connectionID](boost::system::error_code ec, std::size_t bytesWritten)
 		{
 			if (!isCurrentConnectionID(connectionID))
 				return; // Stale completion from a previous connection, stopImpl() already cleared the queue

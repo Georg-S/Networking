@@ -4,9 +4,13 @@
 #include <thread>
 #include <iostream>
 #include <deque>
+#include <utility>
+#include <variant>
 #include <boost/asio.hpp>
 #include <boost/asio/ts/buffer.hpp>
 #include <boost/asio/ts/internet.hpp>
+#include <boost/asio/ssl/context.hpp>
+#include <boost/asio/ssl/stream.hpp>
 
 #include "Message.hpp"
 #include "ThreadSafeQueue.hpp"
@@ -14,24 +18,52 @@
 namespace net 
 {
 	using boost::asio::ip::tcp;
+	using SSLStream = boost::asio::ssl::stream<tcp::socket>;
 
 	class Session
 	{
 	public:
-		Session(std::shared_ptr<tcp::socket> socket);
-		Session(std::shared_ptr<tcp::socket> socket, uint32_t id);
+		Session(tcp::socket socket, uint32_t id = SERVER);
+		Session(tcp::socket socket, boost::asio::ssl::context& sslContext, uint32_t id = SERVER);
+		Session(const Session&) = delete;
+		Session& operator=(const Session&) = delete;
 		virtual ~Session();
+
 		void disconnect();
 		bool isConnected() const;
+		bool isTls() const;
 		uint32_t id() const;
 
-		std::shared_ptr<tcp::socket> m_socket;
+		tcp::socket& lowestLayer();
+		const tcp::socket& lowestLayer() const;
+		SSLStream& sslStream();
+
+		template <typename MutableBufferSequence, typename ReadHandler>
+		void asyncRead(const MutableBufferSequence& buffers, ReadHandler&& handler)
+		{
+			std::visit([&](auto& stream)
+			{
+				boost::asio::async_read(stream, buffers, std::forward<ReadHandler>(handler));
+			}, m_stream);
+		}
+
+		template <typename ConstBufferSequence, typename WriteHandler>
+		void asyncWrite(const ConstBufferSequence& buffers, WriteHandler&& handler)
+		{
+			std::visit([&](auto& stream)
+			{
+				boost::asio::async_write(stream, buffers, std::forward<WriteHandler>(handler));
+			}, m_stream);
+		}
 
 	protected:
 		uint32_t m_id;
+
+	private:
+		std::variant<tcp::socket, SSLStream> m_stream;
 	};
 
-	// Simply extends the base Sesssion class with an authenticated flag
+	// Simply extends the base Session class with an authenticated flag
 	class ServerSession : public Session
 	{
 	public:

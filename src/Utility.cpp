@@ -2,15 +2,15 @@
 
 using namespace net;
 
-net::Session::Session(std::shared_ptr<tcp::socket> socket)
-	: m_socket(socket)
-	, m_id(SERVER)
+net::Session::Session(tcp::socket socket, uint32_t id)
+	: m_id(id)
+	, m_stream(std::in_place_type<tcp::socket>, std::move(socket))
 {
 }
 
-net::Session::Session(std::shared_ptr<tcp::socket> socket, uint32_t id)
-	: m_socket(socket)
-	, m_id(id)
+net::Session::Session(tcp::socket socket, boost::asio::ssl::context& sslContext, uint32_t id)
+	: m_id(id)
+	, m_stream(std::in_place_type<SSLStream>, std::move(socket), sslContext)
 {
 }
 
@@ -21,18 +21,45 @@ net::Session::~Session()
 
 void net::Session::disconnect()
 {
-	if (m_socket->is_open()) 
-		m_socket->close();
+	auto& socket = lowestLayer();
+	if (socket.is_open())
+	{
+		boost::system::error_code ec;
+		socket.close(ec);
+	}
 }
 
 bool net::Session::isConnected() const
 {
-	return m_socket->is_open();
+	return lowestLayer().is_open();
+}
+
+bool net::Session::isTls() const
+{
+	return std::holds_alternative<SSLStream>(m_stream);
 }
 
 uint32_t net::Session::id() const
 {
 	return m_id;
+}
+
+tcp::socket& net::Session::lowestLayer()
+{
+	return const_cast<tcp::socket&>(std::as_const(*this).lowestLayer());
+}
+
+const tcp::socket& net::Session::lowestLayer() const
+{
+	if (auto* ssl = std::get_if<SSLStream>(&m_stream))
+		return ssl->next_layer();
+
+	return std::get<tcp::socket>(m_stream);
+}
+
+SSLStream& net::Session::sslStream()
+{
+	return std::get<SSLStream>(m_stream);
 }
 
 bool net::ServerSession::isAuthenticated() const 

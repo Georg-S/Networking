@@ -37,7 +37,7 @@ namespace net
 
 	private:
 		void connect();
-		void connectTo(const tcp::resolver::results_type& endpoints);
+		void connectTo(const tcp::resolver::results_type& endpoints, std::shared_ptr<Session> session);
 		void disconnect();
 		void readHeader(std::shared_ptr<Session> session);
 		void readBody(std::shared_ptr<Session> session, std::shared_ptr<Message> unfinishedMessage);
@@ -55,7 +55,6 @@ namespace net
 		// Synchronizes connectToServer() / stop() so that the io thread can only be joined once
 		std::mutex m_lifecycleMutex;
 		std::shared_ptr<Session> m_session;
-		std::shared_ptr<tcp::socket> m_socket;
 		uint64_t m_connectionID = 0;
 		bool m_writeInFlight = false; // True while an async_write owns the queue front, so the front is written exactly once.
 		ClientMessageQueue m_inMessages;
