@@ -1,5 +1,7 @@
 #include "TCPServer.hpp"
 
+#include <algorithm>
+
 net::TCPServer::TCPServer(std::string ip, uint16_t port, uint32_t authenticationMessageMaxSize, std::optional<TLSServerConfig> tlsConfig)
 	: m_authenticationMessageMaxBodySize(authenticationMessageMaxSize)
 {
@@ -43,6 +45,9 @@ void net::TCPServer::stop()
 		for (auto& [id, session] : m_sessions)
 			session->disconnect();
 		m_sessions.clear();
+		for (auto& session : m_pendingHandshakes)
+			session->disconnect();
+		m_pendingHandshakes.clear();
 	}
 
 	std::cout << "Server stopped" << std::endl;
@@ -179,41 +184,115 @@ void net::TCPServer::acceptConnection()
 		{
 			std::cout << "Connection failed with error code: " << std::endl << ec.message() << std::endl;
 			acceptConnection();
+
 			return;
 		}
 
-		std::scoped_lock lock(m_sessionMutex);
-		if (m_maxAllowedConnections && (m_sessions.size() >= *m_maxAllowedConnections))
+		std::shared_ptr<ServerSession> tlsSession;
 		{
-			std::cout << "Connection denied, because maximum size of allowed clients is reached" << std::endl;
-			boost::system::error_code closeEc;
-			socket.close(closeEc);
-			acceptConnection(); // Still allow further connections, because a client might disconnect and someone else can take its place
-			return;
+			std::scoped_lock lock(m_sessionMutex);
+			const size_t activeConnections = m_sessions.size() + m_pendingHandshakes.size();
+			if (m_maxAllowedConnections && (activeConnections >= *m_maxAllowedConnections))
+			{
+				std::cout << "Connection denied, because maximum size of allowed clients is reached" << std::endl;
+				boost::system::error_code closeEc;
+				socket.close(closeEc);
+				acceptConnection(); // Still allow further connections, because a client might disconnect and someone else can take its place
+
+				return;
+			}
+
+			boost::system::error_code keepaliveEc;
+			socket.set_option(boost::asio::socket_base::keep_alive(true), keepaliveEc);
+
+			if (m_sslContext)
+			{
+				tlsSession = std::make_shared<ServerSession>(std::move(socket), *m_sslContext, 0);
+				m_pendingHandshakes.insert(tlsSession);
+			}
+			else
+			{
+				auto newSession = std::make_shared<ServerSession>(std::move(socket), 0);
+				registerSession(std::move(newSession));
+			}
 		}
 
-		std::cout << m_sessionId << " connected to server" << std::endl;
-		boost::system::error_code keepaliveEc;
-		socket.set_option(boost::asio::socket_base::keep_alive(true), keepaliveEc);
-		auto newSession = std::make_shared<ServerSession>(std::move(socket), m_sessionId);
-		m_sessions[m_sessionId] = newSession;
-		readHeader(newSession);
-
-		// Create and emplace a message so the user of the server knows, when a client has connected
-		auto message = std::make_shared<ServerMessage>();
-		message->header.messageType = NEW_CONNECTION;
-		message->header.toID = m_sessionId;
-		message->fromID = m_sessionId;
-		m_inMessages.pushBack(message);
-
-		while (m_sessions.count(++m_sessionId))
-		{
-			// Find the first free ID if we've overflowed. 
-			// Theoretically, this could result in an endless loop if the maximum number of simultaneous clients (uint32_t limit) is connected.
-		}
+		if (tlsSession)
+			performTLSHandshake(std::move(tlsSession));
 
 		acceptConnection();
 	});
+}
+
+void net::TCPServer::performTLSHandshake(std::shared_ptr<ServerSession> session)
+{
+	auto timer = std::make_shared<boost::asio::steady_timer>(m_context, TLSHandshakeTimeout);
+	auto completed = std::make_shared<bool>(false);
+
+	timer->async_wait([this, session, completed](const boost::system::error_code& ec)
+	{
+		if (ec || *completed)
+			return;
+
+		*completed = true;
+		std::cout << "TLS handshake timed out ... closing connection" << std::endl;
+		session->disconnect();
+		removePendingHandshake(session);
+	});
+
+	session->sslStream().async_handshake(boost::asio::ssl::stream_base::server,
+		[this, session, timer, completed](const boost::system::error_code& ec)
+		{
+			if (*completed)
+				return;
+
+			*completed = true;
+			timer->cancel();
+
+			if (ec)
+			{
+				std::cout << "TLS handshake failed ... closing connection: " << ec.message() << std::endl;
+				session->disconnect();
+				removePendingHandshake(session);
+
+				return;
+			}
+
+			std::scoped_lock lock(m_sessionMutex);
+			m_pendingHandshakes.erase(session);
+			registerSession(session);
+		});
+}
+
+void net::TCPServer::removePendingHandshake(const std::shared_ptr<ServerSession>& session)
+{
+	std::scoped_lock lock(m_sessionMutex);
+	m_pendingHandshakes.erase(session);
+}
+
+void net::TCPServer::registerSession(std::shared_ptr<ServerSession> session)
+{
+	const uint32_t sessionId = m_sessionId;
+	session->setId(sessionId);
+
+	std::cout << sessionId << " connected to server" << std::endl;
+	m_sessions[sessionId] = session;
+	readHeader(session);
+
+	// Create and emplace a message so the user of the server knows, when a client has connected
+	auto message = std::make_shared<ServerMessage>();
+	message->header.messageType = NEW_CONNECTION;
+	message->header.toID = sessionId;
+	message->fromID = sessionId;
+	m_inMessages.pushBack(message);
+
+	do
+	{
+		// Skip reserved DestinationIDs (SERVER = 0, BROADCAST = 1) on uint32_t wrap-around
+		++m_sessionId;
+		m_sessionId = std::max(m_sessionId, SessionStartId);
+	}
+	while (m_sessions.count(m_sessionId));
 }
 
 void net::TCPServer::readHeader(std::shared_ptr<ServerSession> session)

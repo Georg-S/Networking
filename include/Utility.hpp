@@ -33,6 +33,7 @@ namespace net
 		bool isConnected() const;
 		bool isTls() const;
 		uint32_t id() const;
+		void setId(uint32_t id);
 
 		tcp::socket& lowestLayer();
 		const tcp::socket& lowestLayer() const;

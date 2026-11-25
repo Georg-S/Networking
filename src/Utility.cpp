@@ -44,6 +44,11 @@ uint32_t net::Session::id() const
 	return m_id;
 }
 
+void net::Session::setId(uint32_t id)
+{
+	m_id = id;
+}
+
 tcp::socket& net::Session::lowestLayer()
 {
 	return const_cast<tcp::socket&>(std::as_const(*this).lowestLayer());

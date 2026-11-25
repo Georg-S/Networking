@@ -231,19 +231,39 @@ namespace
 	}
 } // namespace
 
-int main()
+int main(int argc, char* argv[])
 {
 	try
 	{
+		// Optional mode for manual/scripted TLS server testing (e.g. with openssl s_client):
+		//   EchoTest --tls-server <certFile> <keyFile> [port] [durationSeconds]
+		if (argc >= 4 && std::string(argv[1]) == "--tls-server")
+		{
+			const uint16_t port = (argc >= 5) ? static_cast<uint16_t>(std::stoi(argv[4])) : kTestPort;
+			const int durationSec = (argc >= 6) ? std::stoi(argv[5]) : 10;
+
+			net::TLSServerConfig tlsCfg{ argv[2], argv[3] };
+			net::TCPServer server("127.0.0.1", port, 1024, tlsCfg);
+			server.start();
+			std::cout << "TLS server listening on 127.0.0.1:" << port << " for " << durationSec << "s\n" << std::flush;
+
+			std::this_thread::sleep_for(std::chrono::seconds(durationSec));
+			server.stop();
+
+			return 0;
+		}
+
 		testInvalidServerIpThrows();
 		testMissingTLSFilesThrow();
 		testPlainTcpEchoBroadcastAndReconnect();
 		std::cout << "All EchoTest checks passed.\n";
+
 		return 0;
 	}
 	catch (const std::exception& ex)
 	{
 		std::cerr << "[FAIL] " << ex.what() << "\n";
+
 		return 1;
 	}
 }

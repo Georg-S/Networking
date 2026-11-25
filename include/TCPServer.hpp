@@ -2,8 +2,10 @@
 #include <optional>
 #include <memory>
 #include <map>
+#include <set>
 #include <mutex>
 #include <thread>
+#include <chrono>
 #include <boost/asio.hpp>
 #include <boost/asio/ts/buffer.hpp>
 #include <boost/asio/ts/internet.hpp>
@@ -40,17 +42,22 @@ namespace net
 		void sendMessage();
 		void sendMessage(std::shared_ptr<Message> message, std::shared_ptr<ServerSession> session);
 		void acceptConnection();
+		void performTLSHandshake(std::shared_ptr<ServerSession> session);
+		void removePendingHandshake(const std::shared_ptr<ServerSession>& session);
+		void registerSession(std::shared_ptr<ServerSession> session); // Caller must hold m_sessionMutex
 		void readHeader(std::shared_ptr<ServerSession> session);
 		void readBody(std::shared_ptr<ServerSession> session, std::shared_ptr<ServerMessage> unfinishedMessage);
 		void disconnectSession(std::shared_ptr<ServerSession> session);
 
 		static constexpr uint32_t SessionStartId = 2;
+		static constexpr auto TLSHandshakeTimeout = std::chrono::seconds(5);
 		mutable std::mutex m_sessionMutex;
 		// Synchronizes start() / stop() so that the io thread can only be joined once
 		std::mutex m_lifecycleMutex;
+		std::unique_ptr<boost::asio::ssl::context> m_sslContext; // Declared before m_context so it outlives all SSL sessions
 		boost::asio::io_context m_context;
-		std::unique_ptr<boost::asio::ssl::context> m_sslContext;
 		std::map<uint32_t, std::shared_ptr<ServerSession>> m_sessions;
+		std::set<std::shared_ptr<ServerSession>> m_pendingHandshakes;
 		std::unique_ptr<tcp::acceptor> m_acceptor;
 		std::thread m_thread;
 		uint32_t m_sessionId = SessionStartId;
