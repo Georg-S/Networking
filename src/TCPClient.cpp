@@ -89,7 +89,9 @@ bool net::TCPClient::isConnected() const
 void net::TCPClient::connect()
 {
 	boost::system::error_code ec;
-	auto session = std::make_shared<Session>(tcp::socket(m_context));
+	auto session = m_sslContext
+		? std::make_shared<Session>(tcp::socket(m_context), *m_sslContext)
+		: std::make_shared<Session>(tcp::socket(m_context));
 	auto resolver = tcp::resolver(m_context);
 	auto endPoints = resolver.resolve(m_ip, std::to_string(m_port), ec);
 	if (ec)
@@ -113,19 +115,72 @@ void net::TCPClient::connectTo(const tcp::resolver::results_type& endpoints, std
 			{
 				pushSystemMessage(UNABLE_TO_CONNECT);
 				std::cout << "Connecting to server failed: " << std::endl << ec.message() << std::endl;
+
+				return;
+			}
+
+			boost::system::error_code keepaliveEc;
+			session->lowestLayer().set_option(boost::asio::socket_base::keep_alive(true), keepaliveEc);
+
+			if (m_sslContext)
+			{
+				performTLSHandshake(std::move(session), connectionID);
+
 				return;
 			}
 
 			std::cout << "Connected to server" << std::endl;
-			boost::system::error_code keepaliveEc;
-			session->lowestLayer().set_option(boost::asio::socket_base::keep_alive(true), keepaliveEc);
-			{
-				std::scoped_lock lock(m_sessionMutex);
-				m_session = session;
-			}
-			pushSystemMessage(NEW_CONNECTION);
-			readHeader(session);
+			onConnected(std::move(session));
 		});
+}
+
+void net::TCPClient::performTLSHandshake(std::shared_ptr<Session> session, uint64_t connectionID)
+{
+	auto timer = std::make_shared<boost::asio::steady_timer>(m_context, TLSHandshakeTimeout);
+	auto completed = std::make_shared<bool>(false);
+
+	timer->async_wait([this, session, completed, connectionID](const boost::system::error_code& ec)
+	{
+		if (ec || *completed || !isCurrentConnectionID(connectionID))
+			return;
+
+		*completed = true;
+		std::cout << "TLS handshake timed out" << std::endl;
+		session->disconnect();
+		pushSystemMessage(UNABLE_TO_CONNECT);
+	});
+
+	session->sslStream().async_handshake(boost::asio::ssl::stream_base::client,
+		[this, session, timer, completed, connectionID](const boost::system::error_code& ec)
+		{
+			if (*completed || !isCurrentConnectionID(connectionID))
+				return;
+
+			*completed = true;
+			timer->cancel();
+
+			if (ec)
+			{
+				std::cout << "TLS handshake failed: " << ec.message() << std::endl;
+				session->disconnect();
+				pushSystemMessage(UNABLE_TO_CONNECT);
+
+				return;
+			}
+
+			std::cout << "Connected to server (TLS)" << std::endl;
+			onConnected(session);
+		});
+}
+
+void net::TCPClient::onConnected(std::shared_ptr<Session> session)
+{
+	{
+		std::scoped_lock lock(m_sessionMutex);
+		m_session = session;
+	}
+	pushSystemMessage(NEW_CONNECTION);
+	readHeader(std::move(session));
 }
 
 void net::TCPClient::disconnect()

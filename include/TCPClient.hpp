@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <chrono>
 #include <memory>
 #include <thread>
 #include <iostream>
@@ -41,6 +42,8 @@ namespace net
 	private:
 		void connect();
 		void connectTo(const tcp::resolver::results_type& endpoints, std::shared_ptr<Session> session);
+		void performTLSHandshake(std::shared_ptr<Session> session, uint64_t connectionID);
+		void onConnected(std::shared_ptr<Session> session);
 		void disconnect();
 		void readHeader(std::shared_ptr<Session> session);
 		void readBody(std::shared_ptr<Session> session, std::shared_ptr<Message> unfinishedMessage);
@@ -50,11 +53,12 @@ namespace net
 		// True as long as an async operation started with the given connection ID still belongs to the current connection
 		bool isCurrentConnectionID(uint64_t connectionID) const;
 
+		static constexpr auto TLSHandshakeTimeout = std::chrono::seconds(5);
 		std::string m_ip;
 		std::thread m_thread;
 		uint16_t m_port;
+		std::unique_ptr<boost::asio::ssl::context> m_sslContext; // Declared before m_context so it outlives all SSL sessions
 		boost::asio::io_context m_context;
-		std::unique_ptr<boost::asio::ssl::context> m_sslContext;
 		mutable std::mutex m_sessionMutex;
 		// Synchronizes connectToServer() / stop() so that the io thread can only be joined once
 		std::mutex m_lifecycleMutex;

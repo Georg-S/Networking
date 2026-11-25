@@ -33,8 +33,14 @@ if(WIN32)
 	target_link_libraries(Networking PUBLIC crypt32 ws2_32)
 endif()
 
-option(NETWORKING_BUILD_EXAMPLES "Build Networking example/test executables" OFF)
-if(NETWORKING_BUILD_EXAMPLES)
-	add_executable(EchoTest "examples/EchoTest/main.cpp")
-	target_link_libraries(EchoTest PRIVATE Networking)
+option(NETWORKING_BUILD_TESTS "Build Networking test executables" OFF)
+if(NETWORKING_BUILD_TESTS)
+	add_executable(NetworkingTest
+		"tests/main.cpp"
+		"tests/Certificate.hpp"
+		"tests/Certificate.cpp"
+	)
+	target_link_libraries(NetworkingTest PRIVATE Networking)
+	set_target_properties(NetworkingTest PROPERTIES FOLDER "Tests")
+	add_test(NAME NetworkingTest COMMAND NetworkingTest)
 endif()
