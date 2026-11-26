@@ -29,6 +29,47 @@ void net::Session::disconnect()
 	}
 }
 
+void net::Session::asyncDisconnect(
+	boost::asio::io_context& context,
+	std::chrono::milliseconds timeout,
+	std::function<void()> onComplete)
+{
+	if (!isTls() || !isConnected())
+	{
+		disconnect();
+		if (onComplete)
+			onComplete();
+
+		return;
+	}
+
+	auto self = shared_from_this();
+	auto timer = std::make_shared<boost::asio::steady_timer>(context, timeout);
+	auto finished = std::make_shared<bool>(false);
+	auto finish = [self, timer, finished, onComplete = std::move(onComplete)]()
+	{
+		if (*finished)
+			return;
+
+		*finished = true;
+		timer->cancel();
+		self->disconnect();
+		if (onComplete)
+			onComplete();
+	};
+
+	timer->async_wait([finish](const boost::system::error_code& ec)
+	{
+		if (!ec)
+			finish();
+	});
+
+	sslStream().async_shutdown([finish](const boost::system::error_code&)
+	{
+		finish();
+	});
+}
+
 bool net::Session::isConnected() const
 {
 	return lowestLayer().is_open();

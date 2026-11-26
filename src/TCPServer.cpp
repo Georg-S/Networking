@@ -165,7 +165,8 @@ void net::TCPServer::sendMessage(std::shared_ptr<Message> message, std::shared_p
 	{
 		if (ec)
 		{
-			std::cout << "Error occured while writing message ... closing session: " << std::endl << ec.message() << std::endl;
+			if (!isNormalDisconnect(ec))
+				std::cout << "Error occured while writing message ... closing session: " << formatTLSError(ec) << std::endl;
 			disconnectSession(session);
 		}
 
@@ -251,7 +252,7 @@ void net::TCPServer::performTLSHandshake(std::shared_ptr<ServerSession> session)
 
 			if (ec)
 			{
-				std::cout << "TLS handshake failed ... closing connection: " << ec.message() << std::endl;
+				std::cout << "TLS handshake failed ... closing connection: " << formatTLSError(ec) << std::endl;
 				session->disconnect();
 				removePendingHandshake(session);
 
@@ -303,8 +304,10 @@ void net::TCPServer::readHeader(std::shared_ptr<ServerSession> session)
 	{
 		if (ec)
 		{
-			std::cout << "Error reading message header ... closing session: " << std::endl << ec.message() << std::endl;
+			if (!isNormalDisconnect(ec))
+				std::cout << "Error reading message header ... closing session: " << formatTLSError(ec) << std::endl;
 			disconnectSession(session);
+
 			return;
 		}
 
@@ -314,6 +317,7 @@ void net::TCPServer::readHeader(std::shared_ptr<ServerSession> session)
 		{
 			std::cout << "Unauthenticated session received an invalid authentication message ... closing session" << std::endl;
 			disconnectSession(session);
+
 			return;
 		}
 
@@ -332,8 +336,10 @@ void net::TCPServer::readBody(std::shared_ptr<ServerSession> session, std::share
 	{
 		if (ec)
 		{
-			std::cout << "Error reading message body ... closing session: " << std::endl << ec.message() << std::endl;
+			if (!isNormalDisconnect(ec))
+				std::cout << "Error reading message body ... closing session: " << formatTLSError(ec) << std::endl;
 			disconnectSession(session);
+
 			return;
 		}
 		m_inMessages.pushBack(unfinishedMessage);
@@ -346,27 +352,32 @@ void net::TCPServer::disconnectSession(std::shared_ptr<ServerSession> session)
 {
 	boost::asio::post(m_context, [this, session]()
 	{
-		std::scoped_lock lock(m_sessionMutex);
-		session->setAuthenticated(false); // Probably not needed to set it here, but better be safe than sorry
-		session->disconnect();
-		for (auto it = m_sessions.begin(); it != m_sessions.end();)
+		bool wasRegistered = false;
+		uint32_t sessionId = 0;
 		{
-			if (!it->second->isConnected())
+			std::scoped_lock lock(m_sessionMutex);
+			session->setAuthenticated(false); // Probably not needed to set it here, but better be safe than sorry
+			if (auto it = m_sessions.find(session->id()); it != m_sessions.end() && it->second == session)
 			{
-				const auto id = it->first;
-				it = m_sessions.erase(it);
+				sessionId = it->first;
+				m_sessions.erase(it);
+				wasRegistered = true;
+			}
+		}
 
-				// Create and emplace a message so the the server application knows, when a client has disconnected
-				auto message = std::make_shared<ServerMessage>();
-				message->header.messageType = CONNECTION_CLOSED;
-				message->header.toID = id;
-				message->fromID = id;
-				m_inMessages.pushBack(message);
-			}
-			else
-			{
-				++it;
-			}
+		if (session->isTls() && session->isConnected())
+			session->asyncDisconnect(m_context);
+		else
+			session->disconnect();
+
+		if (wasRegistered)
+		{
+			// Create and emplace a message so the server application knows when a client has disconnected
+			auto message = std::make_shared<ServerMessage>();
+			message->header.messageType = CONNECTION_CLOSED;
+			message->header.toID = sessionId;
+			message->fromID = sessionId;
+			m_inMessages.pushBack(message);
 		}
 	});
 }

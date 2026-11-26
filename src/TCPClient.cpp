@@ -1,5 +1,7 @@
 #include "TCPClient.hpp"
 
+#include <future>
+
 using namespace net;
 
 net::TCPClient::TCPClient(std::string ipAddress, uint16_t port, std::optional<TLSClientConfig> tlsConfig)
@@ -37,6 +39,25 @@ bool net::TCPClient::isTLSEnabled() const
 
 void net::TCPClient::stopImpl()
 {
+	std::shared_ptr<Session> activeSession;
+	{
+		std::scoped_lock lock(m_sessionMutex);
+		activeSession = m_session;
+	}
+	if (activeSession && activeSession->isTls() && m_thread.joinable())
+	{
+		auto shutdownDone = std::make_shared<std::promise<void>>();
+		auto future = shutdownDone->get_future();
+		boost::asio::post(m_context, [this, activeSession, shutdownDone]()
+		{
+			activeSession->asyncDisconnect(m_context, std::chrono::milliseconds(500), [shutdownDone]()
+			{
+				shutdownDone->set_value();
+			});
+		});
+		future.wait_for(std::chrono::milliseconds(600));
+	}
+
 	m_context.stop();
 	if (m_thread.joinable())
 		m_thread.join();
@@ -161,7 +182,7 @@ void net::TCPClient::performTLSHandshake(std::shared_ptr<Session> session, uint6
 
 			if (ec)
 			{
-				std::cout << "TLS handshake failed: " << ec.message() << std::endl;
+				std::cout << "TLS handshake failed: " << formatTLSError(ec) << std::endl;
 				session->disconnect();
 				pushSystemMessage(UNABLE_TO_CONNECT);
 
@@ -186,12 +207,12 @@ void net::TCPClient::onConnected(std::shared_ptr<Session> session)
 void net::TCPClient::disconnect()
 {
 	std::scoped_lock lock(m_sessionMutex);
-	if (m_session && m_session->isConnected())
+	if (m_session)
 	{
 		m_session->disconnect(); // For now if we encounter an error while writing / reading a message ... disconnect
 		pushSystemMessage(CONNECTION_CLOSED);
+		m_session = nullptr;
 	}
-	m_session = nullptr;
 }
 
 void net::TCPClient::readHeader(std::shared_ptr<Session> session)
@@ -205,8 +226,10 @@ void net::TCPClient::readHeader(std::shared_ptr<Session> session)
 				return; // Stale completion from a previous connection
 			if (ec)
 			{
-				std::cout << "Error reading message header ... closing session: " << std::endl << ec.message() << std::endl;
+				if (!isNormalDisconnect(ec))
+					std::cout << "Error reading message header ... closing session: " << formatTLSError(ec) << std::endl;
 				disconnect();
+
 				return;
 			}
 			currentMessage->resize();
@@ -226,8 +249,10 @@ void net::TCPClient::readBody(std::shared_ptr<Session> session, std::shared_ptr<
 				return; // Stale completion from a previous connection
 			if (ec)
 			{
-				std::cout << "Error reading message body ... closing session: " << std::endl << ec.message() << std::endl;
+				if (!isNormalDisconnect(ec))
+					std::cout << "Error reading message body ... closing session: " << formatTLSError(ec) << std::endl;
 				disconnect();
+
 				return;
 			}
 			m_inMessages.pushBack(unfinishedMessage);
@@ -268,10 +293,12 @@ void net::TCPClient::sendMessage()
 			const auto newSize = m_outMessages.popFront();
 			if (ec)
 			{
-				std::cout << "Error occured while writing message ... closing socket: " << std::endl << ec.message() << std::endl;
+				if (!isNormalDisconnect(ec))
+					std::cout << "Error occured while writing message ... closing socket: " << formatTLSError(ec) << std::endl;
 				disconnect();
 				if (newSize > 0)
 					boost::asio::post(m_context, [this]() {sendMessage(); });
+
 				return;
 			}
 			//std::cout << "Sent " << bytesWritten << " bytes." << std::endl;

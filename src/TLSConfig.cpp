@@ -2,6 +2,8 @@
 
 #include <stdexcept>
 #include <string>
+#include <boost/asio/error.hpp>
+#include <boost/asio/ssl/error.hpp>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
@@ -108,4 +110,22 @@ std::unique_ptr<boost::asio::ssl::context> net::createClientSSLContext(const TLS
 		throw std::runtime_error("Failed to set TLS serverAuth certificate purpose: " + popLastOpenSSLError());
 
 	return context;
+}
+
+bool net::isNormalDisconnect(const boost::system::error_code& ec)
+{
+	return ec == boost::asio::error::eof
+		|| ec == boost::asio::error::operation_aborted
+		|| ec == boost::asio::ssl::error::stream_truncated;
+}
+
+std::string net::formatTLSError(const boost::system::error_code& ec)
+{
+	if (ec.category() == boost::asio::error::get_ssl_category())
+	{
+		if (const char* reason = ERR_reason_error_string(static_cast<unsigned long>(ec.value())))
+			return std::string(reason);
+	}
+
+	return ec.message();
 }

@@ -233,6 +233,20 @@ static void testEchoBroadcastAndReconnect(
 		require(text == "after-reconnect", "post-reconnect echo payload should match");
 	}
 
+	// 5) Server-initiated disconnect of client B (exercises graceful TLS shutdown from server side)
+	{
+		server.disconnectClient(idB);
+
+		auto serverClosedMsg = waitForServerMessage(server);
+		require(serverClosedMsg && serverClosedMsg->header.messageType == net::CONNECTION_CLOSED && serverClosedMsg->fromID == idB,
+			"server should receive CONNECTION_CLOSED for disconnected client B");
+
+		auto clientClosedMsg = waitForClientMessage(clientB);
+		require(clientClosedMsg && clientClosedMsg->header.messageType == net::CONNECTION_CLOSED,
+			"client B should receive CONNECTION_CLOSED after server.disconnectClient()");
+		require(server.getCountOfConnectedClients() == 1, "server should track 1 connected client after disconnecting B");
+	}
+
 	clientA.stop();
 	clientB.stop();
 	server.stop();

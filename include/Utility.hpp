@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <memory>
 #include <functional>
 #include <thread>
@@ -20,7 +21,7 @@ namespace net
 	using boost::asio::ip::tcp;
 	using SSLStream = boost::asio::ssl::stream<tcp::socket>;
 
-	class Session
+	class Session : public std::enable_shared_from_this<Session>
 	{
 	public:
 		Session(tcp::socket socket, uint32_t id = SERVER);
@@ -30,6 +31,10 @@ namespace net
 		virtual ~Session();
 
 		void disconnect();
+		void asyncDisconnect(
+			boost::asio::io_context& context,
+			std::chrono::milliseconds timeout = std::chrono::milliseconds(500),
+			std::function<void()> onComplete = {});
 		bool isConnected() const;
 		bool isTls() const;
 		uint32_t id() const;
