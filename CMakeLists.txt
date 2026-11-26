@@ -17,7 +17,21 @@ set(SOURCES
 	"src/TLSConfig.cpp"
 	)
 
-find_package(Boost REQUIRED) # Boost.Asio is header-only
+# Boost.Asio is header-only: prefer Boost's CMake config if installed (avoids deprecated FindBoost / CMP0167),
+# otherwise fall back to locating the Boost headers directly via BOOST_ROOT or system paths.
+find_package(Boost CONFIG QUIET)
+if(NOT TARGET Boost::headers)
+	find_path(BOOST_INCLUDE_DIR
+		NAMES boost/asio.hpp
+		HINTS "$ENV{BOOST_ROOT}" "${BOOST_ROOT}"
+	)
+	if(NOT BOOST_INCLUDE_DIR)
+		message(FATAL_ERROR "Could not find Boost headers (boost/asio.hpp). Set BOOST_ROOT or CMAKE_PREFIX_PATH.")
+	endif()
+	add_library(Boost::headers INTERFACE IMPORTED)
+	set_target_properties(Boost::headers PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${BOOST_INCLUDE_DIR}")
+endif()
+
 find_package(Threads REQUIRED)
 if(WIN32 AND NOT DEFINED OPENSSL_USE_STATIC_LIBS)
 	set(OPENSSL_USE_STATIC_LIBS TRUE)
@@ -26,7 +40,7 @@ find_package(OpenSSL 3.0 REQUIRED)
 
 add_library(Networking STATIC ${SOURCES} ${HEADERS})
 set_target_properties(Networking PROPERTIES LINKER_LANGUAGE CXX)
-target_include_directories(Networking PUBLIC "include" $ENV{BOOST_ROOT})
+target_include_directories(Networking PUBLIC "include")
 target_link_libraries(Networking PUBLIC Boost::headers Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
 if(WIN32)
 	target_compile_definitions(Networking PUBLIC _WIN32_WINNT=0x0601)
