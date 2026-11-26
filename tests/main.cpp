@@ -387,6 +387,97 @@ static void testServerStopAndRestart(
 	std::cout << "[PASS] " << label << "\n";
 }
 
+static void testAuthenticationTimeout()
+{
+	net::TCPServer server("127.0.0.1", kTestPort, 1024);
+	server.setAuthenticationTimeout(std::chrono::milliseconds(150));
+	server.start();
+
+	net::TCPClient client("127.0.0.1", kTestPort);
+	client.connectToServer();
+
+	auto clientConn = waitForClientMessage(client);
+	require(clientConn && clientConn->header.messageType == net::NEW_CONNECTION,
+		"client should connect before auth timeout");
+	auto serverConn = waitForServerMessage(server);
+	require(serverConn && serverConn->header.messageType == net::NEW_CONNECTION,
+		"server should register connection before auth timeout");
+
+	// Do NOT send AUTHENTICATION; server should kick the idle session after ~150 ms
+	auto serverClosed = waitForServerMessage(server, std::chrono::seconds(2));
+	require(serverClosed && serverClosed->header.messageType == net::CONNECTION_CLOSED
+		&& serverClosed->fromID == serverConn->fromID,
+		"server should close unauthenticated session on timeout");
+
+	auto clientClosed = waitForClientMessage(client, std::chrono::seconds(2));
+	require(clientClosed && clientClosed->header.messageType == net::CONNECTION_CLOSED,
+		"client should receive CONNECTION_CLOSED after auth timeout");
+	require(server.getCountOfConnectedClients() == 0, "server should have 0 clients after auth timeout");
+
+	client.stop();
+	server.stop();
+	std::cout << "[PASS] testAuthenticationTimeout\n";
+}
+
+static void testMaxMessageBodySizeEnforced()
+{
+	// 1) Server allows per-message-type override (ECHO up to 256) but rejects other types over default (64)
+	{
+		net::TCPServer server("127.0.0.1", kTestPort, 1024);
+		server.setMaxMessageBodySize(64);
+		server.setMaxMessageBodySize(ECHO, 256);
+		server.start();
+
+		net::TCPClient client("127.0.0.1", kTestPort);
+		const uint32_t id = connectAndAuthenticate(server, client, "auth-ok");
+
+		// 128-byte ECHO is allowed by the per-type override
+		std::vector<std::byte> medium(128, std::byte{ 0x42 });
+		client.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, medium));
+		auto allowedMsg = waitForServerMessage(server);
+		require(allowedMsg && allowedMsg->header.messageType == ECHO && allowedMsg->bodySize() == 128,
+			"server should allow ECHO within per-message-type override");
+
+		// 128-byte BROADCAST_MSG exceeds default 64-byte limit and is rejected
+		client.sendMessage(std::make_shared<net::Message>(net::SERVER, BROADCAST_MSG, medium));
+
+		auto serverClosed = waitForServerMessage(server);
+		require(serverClosed && serverClosed->header.messageType == net::CONNECTION_CLOSED && serverClosed->fromID == id,
+			"server should disconnect client sending oversized message");
+		auto clientClosed = waitForClientMessage(client);
+		require(clientClosed && clientClosed->header.messageType == net::CONNECTION_CLOSED,
+			"client should be disconnected after sending oversized message");
+
+		client.stop();
+		server.stop();
+	}
+
+	// 2) Client rejects oversized message from server
+	{
+		net::TCPServer server("127.0.0.1", kTestPort, 1024);
+		server.start();
+
+		net::TCPClient client("127.0.0.1", kTestPort);
+		client.setMaxMessageBodySize(64);
+		const uint32_t id = connectAndAuthenticate(server, client, "auth-ok");
+
+		std::vector<std::byte> oversized(128, std::byte{ 0x42 });
+		server.sendMessage(std::make_shared<net::Message>(id, ECHO, oversized));
+
+		auto clientClosed = waitForClientMessage(client);
+		require(clientClosed && clientClosed->header.messageType == net::CONNECTION_CLOSED,
+			"client should disconnect when receiving oversized message");
+		auto serverClosed = waitForServerMessage(server);
+		require(serverClosed && serverClosed->header.messageType == net::CONNECTION_CLOSED && serverClosed->fromID == id,
+			"server should see client disconnect after oversized message");
+
+		client.stop();
+		server.stop();
+	}
+
+	std::cout << "[PASS] testMaxMessageBodySizeEnforced\n";
+}
+
 int main(int argc, char* argv[])
 {
 	try
@@ -424,6 +515,8 @@ int main(int argc, char* argv[])
 			"testTLSServerStopAndRestart",
 			net::TLSServerConfig{ certs.serverCert(), certs.serverKey() },
 			net::TLSClientConfig{ certs.caCert() });
+		testAuthenticationTimeout();
+		testMaxMessageBodySizeEnforced();
 
 		std::cout << "All NetworkingTest checks passed.\n";
 

@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <chrono>
 #include <memory>
@@ -32,6 +33,16 @@ namespace net
 		void connectToServer(); 
 		void stop();
 		bool isTLSEnabled() const;
+		/// Set the default maximum allowed body size for incoming messages (bytes)
+		void setMaxMessageBodySize(uint32_t maxBodySize);
+		/// Override the maximum allowed body size for a specific message type (bytes)
+		template <typename MessageType>
+		void setMaxMessageBodySize(MessageType messageType, uint32_t maxBodySize)
+		{
+			static_assert(std::is_integral_v<MessageType> || std::is_enum_v<MessageType>,
+				"Message type must be an integral or an enum");
+			m_messageSizeLimits.setMaxBodySize(static_cast<uint32_t>(messageType), maxBodySize);
+		}
 		size_t getMessageCount() const;
 		std::shared_ptr<Message> getFirstMessage();
 		std::shared_ptr<Message> getAndRemoveFirstMessage();
@@ -57,6 +68,7 @@ namespace net
 		std::string m_ip;
 		std::thread m_thread;
 		uint16_t m_port;
+		MessageSizeLimits m_messageSizeLimits;
 		std::unique_ptr<boost::asio::ssl::context> m_sslContext; // Declared before m_context so it outlives all SSL sessions
 		boost::asio::io_context m_context;
 		mutable std::mutex m_sessionMutex;

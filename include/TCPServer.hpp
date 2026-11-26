@@ -31,6 +31,18 @@ namespace net
 		bool isTLSEnabled() const;
 		/// Set the maximum allowed connections / client, nullopt = no limit
 		void setMaxAllowedConnections(std::optional<uint32_t> maxAllowedConnections);
+		/// Set the default maximum allowed body size for incoming messages (bytes)
+		void setMaxMessageBodySize(uint32_t maxBodySize);
+		/// Override the maximum allowed body size for a specific message type (bytes)
+		template <typename MessageType>
+		void setMaxMessageBodySize(MessageType messageType, uint32_t maxBodySize)
+		{
+			static_assert(std::is_integral_v<MessageType> || std::is_enum_v<MessageType>,
+				"Message type must be an integral or an enum");
+			m_messageSizeLimits.setMaxBodySize(static_cast<uint32_t>(messageType), maxBodySize);
+		}
+		/// Set timeout for unauthenticated sessions, nullopt = no timeout
+		void setAuthenticationTimeout(std::optional<std::chrono::milliseconds> timeout);
 		size_t getCountOfConnectedClients() const;
 		std::shared_ptr<ServerMessage> getAndRemoveFirstMessage();
 		void sendMessage(std::shared_ptr<Message> message);
@@ -54,6 +66,7 @@ namespace net
 
 		static constexpr uint32_t SessionStartId = 2;
 		static constexpr auto TLSHandshakeTimeout = std::chrono::seconds(5);
+		static constexpr auto DefaultAuthenticationTimeout = std::chrono::seconds(10);
 		tcp::endpoint m_endpoint;
 		mutable std::mutex m_sessionMutex;
 		// Synchronizes start() / stop() so that the io thread can only be joined once
@@ -72,7 +85,8 @@ namespace net
 		Therefore we need to move a part of the authentication into this lib 
 		and only authentication messages are allowed until the client is authenticated
 		*/
-		uint32_t m_authenticationMessageMaxBodySize = 1000000; 
+		MessageSizeLimits m_messageSizeLimits;
+		std::optional<std::chrono::milliseconds> m_authenticationTimeout = DefaultAuthenticationTimeout;
 		std::optional<uint32_t> m_maxAllowedConnections;
 		ThreadSafeQueue<ServerMessage> m_inMessages;
 		ThreadSafeQueue<Message> m_outMessages;

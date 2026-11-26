@@ -3,8 +3,9 @@
 #include <algorithm>
 
 net::TCPServer::TCPServer(std::string ip, uint16_t port, uint32_t authenticationMessageMaxSize, std::optional<TLSServerConfig> tlsConfig)
-	: m_authenticationMessageMaxBodySize(authenticationMessageMaxSize)
 {
+	m_messageSizeLimits.setMaxBodySize(SystemMessages::AUTHENTICATION, authenticationMessageMaxSize);
+
 	if (tlsConfig)
 		m_sslContext = createServerSSLContext(*tlsConfig);
 
@@ -79,6 +80,17 @@ void net::TCPServer::setMaxAllowedConnections(std::optional<uint32_t> maxAllowed
 {
 	std::scoped_lock lock(m_sessionMutex);
 	m_maxAllowedConnections = maxAllowedConnections;
+}
+
+void net::TCPServer::setMaxMessageBodySize(uint32_t maxBodySize)
+{
+	m_messageSizeLimits.setDefaultMaxBodySize(maxBodySize);
+}
+
+void net::TCPServer::setAuthenticationTimeout(std::optional<std::chrono::milliseconds> timeout)
+{
+	std::scoped_lock lock(m_sessionMutex);
+	m_authenticationTimeout = timeout;
 }
 
 size_t net::TCPServer::getCountOfConnectedClients() const
@@ -324,6 +336,25 @@ void net::TCPServer::registerSession(std::shared_ptr<ServerSession> session)
 	m_sessions[sessionId] = session;
 	readHeader(session);
 
+	if (m_authenticationTimeout)
+	{
+		const uint64_t runID = m_runID.load();
+		auto timer = std::make_shared<boost::asio::steady_timer>(m_context, *m_authenticationTimeout);
+		std::weak_ptr<ServerSession> weakSession = session;
+		timer->async_wait([this, weakSession, timer, runID](const boost::system::error_code& ec)
+		{
+			if (ec || !isCurrentRunID(runID))
+				return;
+
+			auto lockedSession = weakSession.lock();
+			if (!lockedSession || isAuthenticated(lockedSession->id()))
+				return;
+
+			std::cout << "Session " << lockedSession->id() << " authentication timed out ... closing session" << std::endl;
+			disconnectSession(lockedSession);
+		});
+	}
+
 	// Create and emplace a message so the user of the server knows, when a client has connected
 	auto message = std::make_shared<ServerMessage>();
 	message->header.messageType = NEW_CONNECTION;
@@ -359,11 +390,19 @@ void net::TCPServer::readHeader(std::shared_ptr<ServerSession> session)
 			return;
 		}
 
-		const bool validAuthenticationMessage = (currentMessage->header.messageType == SystemMessages::AUTHENTICATION)
-			&& (currentMessage->header.bodySize <= m_authenticationMessageMaxBodySize);
-		if (!isAuthenticated(session->id()) && !validAuthenticationMessage)
+		if (!isAuthenticated(session->id()) && currentMessage->header.messageType != SystemMessages::AUTHENTICATION)
 		{
-			std::cout << "Unauthenticated session received an invalid authentication message ... closing session" << std::endl;
+			std::cout << "Unauthenticated session received a non-authentication message ... closing session" << std::endl;
+			disconnectSession(session);
+
+			return;
+		}
+
+		const uint32_t maxBodySize = m_messageSizeLimits.getMaxBodySize(currentMessage->header.messageType);
+		if (currentMessage->header.bodySize > maxBodySize)
+		{
+			std::cout << "Message body size (" << currentMessage->header.bodySize
+				<< ") exceeds maximum allowed size (" << maxBodySize << ") ... closing session" << std::endl;
 			disconnectSession(session);
 
 			return;

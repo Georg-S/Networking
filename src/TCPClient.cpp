@@ -37,6 +37,11 @@ bool net::TCPClient::isTLSEnabled() const
 	return m_sslContext != nullptr;
 }
 
+void net::TCPClient::setMaxMessageBodySize(uint32_t maxBodySize)
+{
+	m_messageSizeLimits.setDefaultMaxBodySize(maxBodySize);
+}
+
 void net::TCPClient::stopImpl()
 {
 	std::shared_ptr<Session> activeSession;
@@ -228,6 +233,15 @@ void net::TCPClient::readHeader(std::shared_ptr<Session> session)
 			{
 				if (!isNormalDisconnect(ec))
 					std::cout << "Error reading message header ... closing session: " << formatTLSError(ec) << std::endl;
+				disconnect();
+
+				return;
+			}
+			const uint32_t maxBodySize = m_messageSizeLimits.getMaxBodySize(currentMessage->header.messageType);
+			if (currentMessage->header.bodySize > maxBodySize)
+			{
+				std::cout << "Message body size (" << currentMessage->header.bodySize
+					<< ") exceeds maximum allowed size (" << maxBodySize << ") ... closing session" << std::endl;
 				disconnect();
 
 				return;

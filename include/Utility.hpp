@@ -5,6 +5,8 @@
 #include <thread>
 #include <iostream>
 #include <deque>
+#include <mutex>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <boost/asio.hpp>
@@ -79,5 +81,20 @@ namespace net
 
 	private:
 		bool m_authenticated = false;
+	};
+
+	class MessageSizeLimits
+	{
+	public:
+		static constexpr uint32_t DefaultMaxBodySize = 16 * 1024 * 1024; // 16 MiB
+
+		void setDefaultMaxBodySize(uint32_t maxBodySize);
+		void setMaxBodySize(uint32_t messageType, uint32_t maxBodySize);
+		uint32_t getMaxBodySize(uint32_t messageType) const;
+
+	private:
+		mutable std::mutex m_mutex;
+		uint32_t m_defaultMaxBodySize = DefaultMaxBodySize;
+		std::unordered_map<uint32_t, uint32_t> m_overrides;
 	};
 }
