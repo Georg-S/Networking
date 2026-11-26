@@ -126,6 +126,35 @@ void net::ServerSession::setAuthenticated(bool value)
 	m_authenticated = value;
 }
 
+bool net::ServerSession::enqueueOutMessage(std::shared_ptr<Message> message)
+{
+	const bool wasEmpty = m_outMessages.empty();
+	m_outMessages.emplace_back(std::move(message));
+
+	return wasEmpty;
+}
+
+std::shared_ptr<Message> net::ServerSession::frontOutMessage() const
+{
+	if (m_outMessages.empty())
+		return nullptr;
+
+	return m_outMessages.front();
+}
+
+bool net::ServerSession::popFrontOutMessage()
+{
+	if (!m_outMessages.empty())
+		m_outMessages.pop_front();
+
+	return !m_outMessages.empty();
+}
+
+void net::ServerSession::clearOutMessages()
+{
+	m_outMessages.clear();
+}
+
 void net::MessageSizeLimits::setDefaultMaxBodySize(uint32_t maxBodySize)
 {
 	std::scoped_lock lock(m_mutex);

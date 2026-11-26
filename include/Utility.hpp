@@ -74,7 +74,7 @@ namespace net
 		std::atomic<bool> m_connected{ false };
 	};
 
-	// Simply extends the base Session class with an authenticated flag
+	// Simply extends the base Session class with an authenticated flag and per-session outbound queue
 	class ServerSession : public Session
 	{
 	public:
@@ -82,8 +82,17 @@ namespace net
 		bool isAuthenticated() const;
 		void setAuthenticated(bool value);
 
+		// Per-session outbound queue (accessed only on the server I/O thread)
+		// Returns true if the queue was empty before pushing (caller should start asyncWrite)
+		bool enqueueOutMessage(std::shared_ptr<Message> message);
+		std::shared_ptr<Message> frontOutMessage() const;
+		// Pops the front message and returns true if more messages remain in the queue
+		bool popFrontOutMessage();
+		void clearOutMessages();
+
 	private:
 		bool m_authenticated = false;
+		std::deque<std::shared_ptr<Message>> m_outMessages;
 	};
 
 	class MessageSizeLimits

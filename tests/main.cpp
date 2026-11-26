@@ -195,6 +195,36 @@ static void testEchoBroadcastAndReconnect(
 			"client A should receive PING (and not the ignored broadcast)");
 	}
 
+	// 2b) Interleaved burst of queued messages to both clients (exercises per-session out-queues)
+	{
+		constexpr uint32_t kBurstCount = 20;
+		for (uint32_t i = 0; i < kBurstCount; ++i)
+		{
+			net::DataBuffer bufA;
+			bufA.addDataToBuffer(i);
+			server.sendMessage(std::make_shared<net::Message>(idA, ECHO, bufA));
+
+			net::DataBuffer bufB;
+			bufB.addDataToBuffer(i + 1000);
+			server.sendMessage(std::make_shared<net::Message>(idB, ECHO, bufB));
+		}
+
+		for (uint32_t i = 0; i < kBurstCount; ++i)
+		{
+			auto mA = waitForClientMessage(clientA);
+			require(mA && mA->header.messageType == ECHO, "client A should receive burst ECHO");
+			uint32_t valA = 0;
+			mA->getBodyAsDataBuffer().getDataFromBuffer(&valA);
+			require(valA == i, "client A burst messages should arrive in FIFO order");
+
+			auto mB = waitForClientMessage(clientB);
+			require(mB && mB->header.messageType == ECHO, "client B should receive burst ECHO");
+			uint32_t valB = 0;
+			mB->getBodyAsDataBuffer().getDataFromBuffer(&valB);
+			require(valB == i + 1000, "client B burst messages should arrive in FIFO order");
+		}
+	}
+
 	// 3) Disconnect client A and verify both client and server notifications
 	{
 		clientA.stop();

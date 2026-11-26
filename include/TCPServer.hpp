@@ -52,9 +52,8 @@ namespace net
 		void setAuthenticated(uint32_t id, bool value);
 
 	private:
-		void postSendMessage();
-		void sendMessage();
-		void sendMessage(std::shared_ptr<Message> message, std::shared_ptr<ServerSession> session);
+		void enqueueMessage(std::shared_ptr<Message> message);
+		void writeNextMessage(std::shared_ptr<ServerSession> session);
 		void acceptConnection();
 		void performTLSHandshake(std::shared_ptr<ServerSession> session);
 		void removePendingHandshake(const std::shared_ptr<ServerSession>& session);
@@ -89,6 +88,5 @@ namespace net
 		std::optional<std::chrono::milliseconds> m_authenticationTimeout = DefaultAuthenticationTimeout;
 		std::optional<uint32_t> m_maxAllowedConnections;
 		ThreadSafeQueue<ServerMessage> m_inMessages;
-		ThreadSafeQueue<Message> m_outMessages;
 	};
 }

@@ -62,7 +62,6 @@ void net::TCPServer::stop()
 		m_pendingHandshakes.clear();
 	}
 
-	m_outMessages.clear();
 	std::cout << "Server stopped" << std::endl;
 }
 
@@ -106,15 +105,26 @@ std::shared_ptr<net::ServerMessage> net::TCPServer::getAndRemoveFirstMessage()
 
 void net::TCPServer::sendMessage(std::shared_ptr<Message> message)
 {
-	auto size = m_outMessages.pushBack(message);
-	if (size == 1)
-		postSendMessage();
+	if (!message)
+		return;
+
+	const uint64_t runID = m_runID.load();
+	boost::asio::post(m_context, [this, runID, message = std::move(message)]() mutable
+	{
+		if (!isCurrentRunID(runID))
+			return;
+
+		enqueueMessage(std::move(message));
+	});
 }
 
 void net::TCPServer::broadcastMessage(std::shared_ptr<Message> message, std::initializer_list<uint32_t> ignoreIDs)
 {
+	if (!message)
+		return;
+
 	const uint64_t runID = m_runID.load();
-	boost::asio::post(m_context, [this, runID, ignoreIDs = std::vector<uint32_t>(ignoreIDs), message]()
+	boost::asio::post(m_context, [this, runID, ignoreIDs = std::vector<uint32_t>(ignoreIDs), message = std::move(message)]()
 	{
 		if (!isCurrentRunID(runID))
 			return;
@@ -135,7 +145,7 @@ void net::TCPServer::broadcastMessage(std::shared_ptr<Message> message, std::ini
 
 			auto newMessage = std::make_shared<Message>(*message);
 			newMessage->setToID(session->id());
-			sendMessage(newMessage);
+			enqueueMessage(std::move(newMessage));
 		}
 	}
 	);
@@ -163,53 +173,49 @@ void net::TCPServer::setAuthenticated(uint32_t id, bool value)
 		m_sessions[id]->setAuthenticated(value);
 }
 
-void net::TCPServer::postSendMessage()
+void net::TCPServer::enqueueMessage(std::shared_ptr<Message> message)
 {
-	const uint64_t runID = m_runID.load();
-	boost::asio::post(m_context, [this, runID]()
-	{
-		if (!isCurrentRunID(runID))
-			return;
-
-		sendMessage();
-	});
-}
-
-void net::TCPServer::sendMessage()
-{
-	auto message = m_outMessages.front();
 	if (!message)
-		return; // Can happen when a stale posted invocation runs after stop() cleared the queue
+		return;
 
 	if (message->header.toID == SERVER)
 	{
 		std::cout << "Message sent from server to server ... do nothing" << std::endl;
-		auto count = m_outMessages.popFront();
-		if (count > 0)
-			postSendMessage();
+
+		return;
 	}
-	else
+
+	std::shared_ptr<ServerSession> session;
 	{
+		std::scoped_lock lock(m_sessionMutex);
 		auto iter = m_sessions.find(message->header.toID);
-		if (iter == m_sessions.end())
-		{
-			std::cout << "Message could not be sent, client not found " << std::endl;
-			auto count = m_outMessages.popFront();
-			if (count > 0)
-				postSendMessage();
-
-			return;
-		}
-
-		sendMessage(message, iter->second);
+		if (iter != m_sessions.end())
+			session = iter->second;
 	}
+	if (!session)
+	{
+		std::cout << "Message could not be sent, client not found " << std::endl;
+
+		return;
+	}
+
+	if (session->enqueueOutMessage(std::move(message)))
+		writeNextMessage(std::move(session));
 }
 
-void net::TCPServer::sendMessage(std::shared_ptr<Message> message, std::shared_ptr<ServerSession> session)
+void net::TCPServer::writeNextMessage(std::shared_ptr<ServerSession> session)
 {
+	auto message = session->frontOutMessage();
+	if (!message || !session->isConnected())
+	{
+		session->clearOutMessages();
+
+		return;
+	}
+
 	const uint64_t runID = m_runID.load();
 	session->asyncWrite(boost::asio::buffer(message->getMessageStart(), message->messageSize()),
-		[this, session, runID](boost::system::error_code ec, std::size_t bytesWritten)
+		[this, session, message, runID](boost::system::error_code ec, std::size_t bytesWritten)
 	{
 		if (!isCurrentRunID(runID))
 			return; // Stale completion from a previous server run
@@ -218,12 +224,14 @@ void net::TCPServer::sendMessage(std::shared_ptr<Message> message, std::shared_p
 		{
 			if (!isNormalDisconnect(ec))
 				std::cout << "Error occured while writing message ... closing session: " << formatTLSError(ec) << std::endl;
+			session->clearOutMessages();
 			disconnectSession(session);
+
+			return;
 		}
 
-		auto newQueueSize = m_outMessages.popFront();
-		if (newQueueSize > 0)
-			sendMessage();
+		if (session->popFrontOutMessage())
+			writeNextMessage(session);
 	});
 }
 
