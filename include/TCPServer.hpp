@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <optional>
 #include <memory>
 #include <map>
@@ -39,6 +40,7 @@ namespace net
 		void setAuthenticated(uint32_t id, bool value);
 
 	private:
+		void postSendMessage();
 		void sendMessage();
 		void sendMessage(std::shared_ptr<Message> message, std::shared_ptr<ServerSession> session);
 		void acceptConnection();
@@ -48,9 +50,11 @@ namespace net
 		void readHeader(std::shared_ptr<ServerSession> session);
 		void readBody(std::shared_ptr<ServerSession> session, std::shared_ptr<ServerMessage> unfinishedMessage);
 		void disconnectSession(std::shared_ptr<ServerSession> session);
+		bool isCurrentRunID(uint64_t runID) const;
 
 		static constexpr uint32_t SessionStartId = 2;
 		static constexpr auto TLSHandshakeTimeout = std::chrono::seconds(5);
+		tcp::endpoint m_endpoint;
 		mutable std::mutex m_sessionMutex;
 		// Synchronizes start() / stop() so that the io thread can only be joined once
 		std::mutex m_lifecycleMutex;
@@ -60,6 +64,7 @@ namespace net
 		std::set<std::shared_ptr<ServerSession>> m_pendingHandshakes;
 		std::unique_ptr<tcp::acceptor> m_acceptor;
 		std::thread m_thread;
+		std::atomic<uint64_t> m_runID{ 0 };
 		uint32_t m_sessionId = SessionStartId;
 		/*
 		If the client is actually connected to the internet,

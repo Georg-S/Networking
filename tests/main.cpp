@@ -319,8 +319,72 @@ static void testTLSNegativeCases(const test::TempCertBundle& certs)
 
 		plainClient.stop();
 		server.stop();
-		std::cout << "[PASS] testTLSRejectsPlainClient\n";
+	std::cout << "[PASS] testTLSRejectsPlainClient\n";
 	}
+}
+
+static void testServerStopAndRestart(
+	const std::string& label,
+	std::optional<net::TLSServerConfig> serverTLS,
+	std::optional<net::TLSClientConfig> clientTLS)
+{
+	net::TCPServer server("127.0.0.1", kTestPort, 1024, std::move(serverTLS));
+	server.start();
+
+	net::TCPClient client("127.0.0.1", kTestPort, clientTLS);
+
+	// 1) Connect and echo on first run
+	{
+		const uint32_t id = connectAndAuthenticate(server, client, "run-1");
+		net::DataBuffer payload;
+		payload.addDataToBuffer(std::string("first-run"));
+		client.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
+
+		auto srvMsg = waitForServerMessage(server);
+		require(srvMsg && srvMsg->header.messageType == ECHO && srvMsg->fromID == id,
+			"server should receive ECHO on first run");
+		server.sendMessage(std::make_shared<net::Message>(id, ECHO, srvMsg->getBodyAsDataBuffer()));
+
+		auto reply = waitForClientMessage(client);
+		require(reply && reply->header.messageType == ECHO, "client should receive ECHO on first run");
+	}
+
+	// 2) Stop server: client disconnects and port is closed
+	server.stop();
+	require(server.getCountOfConnectedClients() == 0, "server should have 0 clients after stop()");
+	auto closedMsg = waitForClientMessage(client);
+	require(closedMsg && closedMsg->header.messageType == net::CONNECTION_CLOSED,
+		"client should receive CONNECTION_CLOSED when server stops");
+
+	client.connectToServer();
+	auto unableMsg = waitForClientMessage(client);
+	require(unableMsg && unableMsg->header.messageType == net::UNABLE_TO_CONNECT,
+		"connecting while server is stopped should fail with UNABLE_TO_CONNECT");
+
+	// 3) Restart server and verify a new connection + echo works cleanly
+	server.start();
+	{
+		const uint32_t id = connectAndAuthenticate(server, client, "run-2");
+		net::DataBuffer payload;
+		payload.addDataToBuffer(std::string("second-run"));
+		client.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
+
+		auto srvMsg = waitForServerMessage(server);
+		require(srvMsg && srvMsg->header.messageType == ECHO && srvMsg->fromID == id,
+			"server should receive ECHO after restart");
+		server.sendMessage(std::make_shared<net::Message>(id, ECHO, srvMsg->getBodyAsDataBuffer()));
+
+		auto reply = waitForClientMessage(client);
+		require(reply && reply->header.messageType == ECHO, "client should receive ECHO after restart");
+		auto buf = reply->getBodyAsDataBuffer();
+		std::string text;
+		buf.getDataFromBuffer(&text);
+		require(text == "second-run", "echo payload after restart should match");
+	}
+
+	client.stop();
+	server.stop();
+	std::cout << "[PASS] " << label << "\n";
 }
 
 int main(int argc, char* argv[])
@@ -355,6 +419,11 @@ int main(int argc, char* argv[])
 			net::TLSServerConfig{ certs.serverCert(), certs.serverKey() },
 			net::TLSClientConfig{ certs.caCert() });
 		testTLSNegativeCases(certs);
+		testServerStopAndRestart("testPlainTCPServerStopAndRestart", std::nullopt, std::nullopt);
+		testServerStopAndRestart(
+			"testTLSServerStopAndRestart",
+			net::TLSServerConfig{ certs.serverCert(), certs.serverKey() },
+			net::TLSClientConfig{ certs.caCert() });
 
 		std::cout << "All NetworkingTest checks passed.\n";
 

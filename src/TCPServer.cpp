@@ -14,10 +14,7 @@ net::TCPServer::TCPServer(std::string ip, uint16_t port, uint32_t authentication
 	if (ec)
 		throw std::invalid_argument("Invalid ip address (" + ip + ") error: " + ec.message());
 
-	// Throws boost::system::system_error if the endpoint can't be opened / bound (e.g. port already in use)
-	m_acceptor = std::make_unique<tcp::acceptor>(m_context, tcp::endpoint(address, port));
-
-	acceptConnection();
+	m_endpoint = tcp::endpoint(address, port);
 }
 
 net::TCPServer::~TCPServer()
@@ -30,6 +27,11 @@ void net::TCPServer::start()
 	std::scoped_lock lock(m_lifecycleMutex);
 	if (m_thread.joinable())
 		return; // Already running
+
+	m_context.restart();
+	// Throws boost::system::system_error if the endpoint can't be opened / bound (e.g. port already in use)
+	m_acceptor = std::make_unique<tcp::acceptor>(m_context, m_endpoint);
+	acceptConnection();
 	m_thread = std::thread([this]() {m_context.run(); });
 }
 
@@ -39,6 +41,15 @@ void net::TCPServer::stop()
 	m_context.stop();
 	if (m_thread.joinable())
 		m_thread.join();
+
+	++m_runID;
+
+	if (m_acceptor)
+	{
+		boost::system::error_code ec;
+		m_acceptor->close(ec);
+		m_acceptor.reset();
+	}
 
 	{
 		std::scoped_lock lock(m_sessionMutex);
@@ -50,7 +61,13 @@ void net::TCPServer::stop()
 		m_pendingHandshakes.clear();
 	}
 
+	m_outMessages.clear();
 	std::cout << "Server stopped" << std::endl;
+}
+
+bool net::TCPServer::isCurrentRunID(uint64_t runID) const
+{
+	return runID == m_runID.load();
 }
 
 bool net::TCPServer::isTLSEnabled() const
@@ -79,13 +96,17 @@ void net::TCPServer::sendMessage(std::shared_ptr<Message> message)
 {
 	auto size = m_outMessages.pushBack(message);
 	if (size == 1)
-		boost::asio::post(m_context, [this]() {sendMessage(); });
+		postSendMessage();
 }
 
 void net::TCPServer::broadcastMessage(std::shared_ptr<Message> message, std::initializer_list<uint32_t> ignoreIDs)
 {
-	boost::asio::post(m_context, [this, ignoreIDs = std::vector<uint32_t>(ignoreIDs), message]()
+	const uint64_t runID = m_runID.load();
+	boost::asio::post(m_context, [this, runID, ignoreIDs = std::vector<uint32_t>(ignoreIDs), message]()
 	{
+		if (!isCurrentRunID(runID))
+			return;
+
 		for (auto& [id, session] : m_sessions)
 		{
 			bool ignoreMessage = false;
@@ -130,17 +151,30 @@ void net::TCPServer::setAuthenticated(uint32_t id, bool value)
 		m_sessions[id]->setAuthenticated(value);
 }
 
+void net::TCPServer::postSendMessage()
+{
+	const uint64_t runID = m_runID.load();
+	boost::asio::post(m_context, [this, runID]()
+	{
+		if (!isCurrentRunID(runID))
+			return;
+
+		sendMessage();
+	});
+}
+
 void net::TCPServer::sendMessage()
 {
-	assert(!m_outMessages.empty());
 	auto message = m_outMessages.front();
+	if (!message)
+		return; // Can happen when a stale posted invocation runs after stop() cleared the queue
 
 	if (message->header.toID == SERVER)
 	{
 		std::cout << "Message sent from server to server ... do nothing" << std::endl;
 		auto count = m_outMessages.popFront();
 		if (count > 0)
-			boost::asio::post(m_context, [this]() {sendMessage(); });
+			postSendMessage();
 	}
 	else
 	{
@@ -150,7 +184,8 @@ void net::TCPServer::sendMessage()
 			std::cout << "Message could not be sent, client not found " << std::endl;
 			auto count = m_outMessages.popFront();
 			if (count > 0)
-				boost::asio::post(m_context, [this]() {sendMessage(); });
+				postSendMessage();
+
 			return;
 		}
 
@@ -160,9 +195,13 @@ void net::TCPServer::sendMessage()
 
 void net::TCPServer::sendMessage(std::shared_ptr<Message> message, std::shared_ptr<ServerSession> session)
 {
+	const uint64_t runID = m_runID.load();
 	session->asyncWrite(boost::asio::buffer(message->getMessageStart(), message->messageSize()),
-		[this, session](boost::system::error_code ec, std::size_t bytesWritten)
+		[this, session, runID](boost::system::error_code ec, std::size_t bytesWritten)
 	{
+		if (!isCurrentRunID(runID))
+			return; // Stale completion from a previous server run
+
 		if (ec)
 		{
 			if (!isNormalDisconnect(ec))
@@ -178,9 +217,13 @@ void net::TCPServer::sendMessage(std::shared_ptr<Message> message, std::shared_p
 
 void net::TCPServer::acceptConnection()
 {
+	const uint64_t runID = m_runID.load();
 	m_acceptor->async_accept(
-		[this](boost::system::error_code ec, tcp::socket socket)
+		[this, runID](boost::system::error_code ec, tcp::socket socket)
 	{
+		if (!isCurrentRunID(runID))
+			return; // Stale completion from a previous server run
+
 		if (ec)
 		{
 			std::cout << "Connection failed with error code: " << std::endl << ec.message() << std::endl;
@@ -227,12 +270,13 @@ void net::TCPServer::acceptConnection()
 
 void net::TCPServer::performTLSHandshake(std::shared_ptr<ServerSession> session)
 {
+	const uint64_t runID = m_runID.load();
 	auto timer = std::make_shared<boost::asio::steady_timer>(m_context, TLSHandshakeTimeout);
 	auto completed = std::make_shared<bool>(false);
 
-	timer->async_wait([this, session, completed](const boost::system::error_code& ec)
+	timer->async_wait([this, session, completed, runID](const boost::system::error_code& ec)
 	{
-		if (ec || *completed)
+		if (ec || *completed || !isCurrentRunID(runID))
 			return;
 
 		*completed = true;
@@ -242,9 +286,9 @@ void net::TCPServer::performTLSHandshake(std::shared_ptr<ServerSession> session)
 	});
 
 	session->sslStream().async_handshake(boost::asio::ssl::stream_base::server,
-		[this, session, timer, completed](const boost::system::error_code& ec)
+		[this, session, timer, completed, runID](const boost::system::error_code& ec)
 		{
-			if (*completed)
+			if (*completed || !isCurrentRunID(runID))
 				return;
 
 			*completed = true;
@@ -299,9 +343,13 @@ void net::TCPServer::registerSession(std::shared_ptr<ServerSession> session)
 void net::TCPServer::readHeader(std::shared_ptr<ServerSession> session)
 {
 	auto currentMessage = std::make_shared<ServerMessage>();
+	const uint64_t runID = m_runID.load();
 	session->asyncRead(boost::asio::buffer(&currentMessage->header, Message::headerSize()),
-		[this, session, currentMessage](boost::system::error_code ec, size_t bytesRead)
+		[this, session, currentMessage, runID](boost::system::error_code ec, size_t bytesRead)
 	{
+		if (!isCurrentRunID(runID))
+			return; // Stale completion from a previous server run
+
 		if (ec)
 		{
 			if (!isNormalDisconnect(ec))
@@ -331,9 +379,13 @@ void net::TCPServer::readHeader(std::shared_ptr<ServerSession> session)
 
 void net::TCPServer::readBody(std::shared_ptr<ServerSession> session, std::shared_ptr<ServerMessage> unfinishedMessage)
 {
+	const uint64_t runID = m_runID.load();
 	session->asyncRead(boost::asio::buffer(unfinishedMessage->getBodyStart(), unfinishedMessage->bodySize()),
-		[this, session, unfinishedMessage](boost::system::error_code ec, size_t bytesRead)
+		[this, session, unfinishedMessage, runID](boost::system::error_code ec, size_t bytesRead)
 	{
+		if (!isCurrentRunID(runID))
+			return; // Stale completion from a previous server run
+
 		if (ec)
 		{
 			if (!isNormalDisconnect(ec))
@@ -350,8 +402,12 @@ void net::TCPServer::readBody(std::shared_ptr<ServerSession> session, std::share
 
 void net::TCPServer::disconnectSession(std::shared_ptr<ServerSession> session)
 {
-	boost::asio::post(m_context, [this, session]()
+	const uint64_t runID = m_runID.load();
+	boost::asio::post(m_context, [this, session, runID]()
 	{
+		if (!isCurrentRunID(runID))
+			return;
+
 		bool wasRegistered = false;
 		uint32_t sessionId = 0;
 		{
