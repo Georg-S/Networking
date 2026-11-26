@@ -1,6 +1,7 @@
 #include "TCPServer.hpp"
 
 #include <algorithm>
+#include <iostream>
 
 net::TCPServer::TCPServer(std::string ip, uint16_t port, uint32_t authenticationMessageMaxSize, std::optional<TLSServerConfig> tlsConfig)
 {
@@ -145,7 +146,8 @@ void net::TCPServer::broadcastMessage(std::shared_ptr<Message> message, std::ini
 
 			auto newMessage = std::make_shared<Message>(*message);
 			newMessage->setToID(session->id());
-			enqueueMessage(std::move(newMessage));
+			if (session->enqueueOutMessage(std::move(newMessage)))
+				writeNextMessage(session);
 		}
 	}
 	);
@@ -163,6 +165,7 @@ bool net::TCPServer::isAuthenticated(uint32_t id) const
 	std::scoped_lock lock(m_sessionMutex);
 	if (m_sessions.count(id))
 		return m_sessions.at(id)->isAuthenticated();
+
 	return false;
 }
 
@@ -355,7 +358,7 @@ void net::TCPServer::registerSession(std::shared_ptr<ServerSession> session)
 				return;
 
 			auto lockedSession = weakSession.lock();
-			if (!lockedSession || isAuthenticated(lockedSession->id()))
+			if (!lockedSession || !lockedSession->isConnected() || isAuthenticated(lockedSession->id()))
 				return;
 
 			std::cout << "Session " << lockedSession->id() << " authentication timed out ... closing session" << std::endl;
@@ -468,7 +471,7 @@ void net::TCPServer::disconnectSession(std::shared_ptr<ServerSession> session)
 			}
 		}
 
-		if (session->isTls() && session->isConnected())
+		if (session->isTLS() && session->isConnected())
 			session->asyncDisconnect(m_context);
 		else
 			session->disconnect();

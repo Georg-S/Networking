@@ -37,7 +37,7 @@ void net::Session::asyncDisconnect(
 	std::chrono::milliseconds timeout,
 	std::function<void()> onComplete)
 {
-	if (!isTls() || !m_connected.exchange(false))
+	if (!isTLS() || !m_connected.exchange(false))
 	{
 		disconnect();
 		if (onComplete)
@@ -83,7 +83,7 @@ void net::Session::setConnected(bool connected)
 	m_connected.store(connected);
 }
 
-bool net::Session::isTls() const
+bool net::Session::isTLS() const
 {
 	return std::holds_alternative<SSLStream>(m_stream);
 }

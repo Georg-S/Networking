@@ -349,7 +349,7 @@ static void testTLSNegativeCases(const test::TempCertBundle& certs)
 
 		plainClient.stop();
 		server.stop();
-	std::cout << "[PASS] testTLSRejectsPlainClient\n";
+		std::cout << "[PASS] testTLSRejectsPlainClient\n";
 	}
 }
 
@@ -523,6 +523,42 @@ static void testUnresolvableHostReportsUnableToConnect()
 	std::cout << "[PASS] testUnresolvableHostReportsUnableToConnect\n";
 }
 
+static void testMaxAllowedConnections(const test::TempCertBundle& certs)
+{
+	net::TLSServerConfig srvCfg{ certs.serverCert(), certs.serverKey() };
+	net::TLSClientConfig cliCfg{ certs.caCert() };
+
+	net::TCPServer server("127.0.0.1", kTestPort, 1024, srvCfg);
+	server.setMaxAllowedConnections(1);
+	server.start();
+
+	net::TCPClient clientA("127.0.0.1", kTestPort, cliCfg);
+	const uint32_t idA = connectAndAuthenticate(server, clientA, "first");
+	require(server.getCountOfConnectedClients() == 1, "server should have 1 client");
+
+	// Second client should be denied while limit (1) is full
+	net::TCPClient clientB("127.0.0.1", kTestPort, cliCfg);
+	clientB.connectToServer();
+	auto deniedMsg = waitForClientMessage(clientB);
+	require(deniedMsg && deniedMsg->header.messageType == net::UNABLE_TO_CONNECT,
+		"second client should be denied when maxAllowedConnections is reached");
+	require(!clientB.isConnected(), "denied client should not be connected");
+	require(server.getCountOfConnectedClients() == 1, "server should still have 1 client");
+
+	// Once first client disconnects, second client should be allowed
+	clientA.stop();
+	auto closedA = waitForServerMessage(server);
+	require(closedA && closedA->header.messageType == net::CONNECTION_CLOSED && closedA->fromID == idA,
+		"server should receive CONNECTION_CLOSED for first client");
+
+	connectAndAuthenticate(server, clientB, "second");
+	require(server.getCountOfConnectedClients() == 1, "server should accept second client after slot frees");
+
+	clientB.stop();
+	server.stop();
+	std::cout << "[PASS] testMaxAllowedConnections\n";
+}
+
 int main(int argc, char* argv[])
 {
 	try
@@ -563,6 +599,7 @@ int main(int argc, char* argv[])
 		testAuthenticationTimeout();
 		testMaxMessageBodySizeEnforced();
 		testUnresolvableHostReportsUnableToConnect();
+		testMaxAllowedConnections(certs);
 
 		std::cout << "All NetworkingTest checks passed.\n";
 

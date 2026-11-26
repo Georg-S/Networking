@@ -3,8 +3,6 @@
 #include <chrono>
 #include <memory>
 #include <functional>
-#include <thread>
-#include <iostream>
 #include <deque>
 #include <mutex>
 #include <unordered_map>
@@ -40,7 +38,7 @@ namespace net
 			std::function<void()> onComplete = {});
 		bool isConnected() const;
 		void setConnected(bool connected);
-		bool isTls() const;
+		bool isTLS() const;
 		uint32_t id() const;
 		void setId(uint32_t id);
 

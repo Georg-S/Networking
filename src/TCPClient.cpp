@@ -1,6 +1,7 @@
 #include "TCPClient.hpp"
 
 #include <future>
+#include <iostream>
 
 using namespace net;
 
@@ -49,7 +50,7 @@ void net::TCPClient::stopImpl()
 		std::scoped_lock lock(m_sessionMutex);
 		activeSession = m_session;
 	}
-	if (activeSession && activeSession->isTls() && m_thread.joinable())
+	if (activeSession && activeSession->isTLS() && m_thread.joinable())
 	{
 		auto shutdownDone = std::make_shared<std::promise<void>>();
 		auto future = shutdownDone->get_future();
@@ -101,7 +102,10 @@ void net::TCPClient::popFrontMessage()
 
 void net::TCPClient::sendMessage(std::shared_ptr<Message> message)
 {
-	auto size = m_outMessages.pushBack(message);
+	if (!message)
+		return;
+
+	auto size = m_outMessages.pushBack(std::move(message));
 	if (size == 1)
 		boost::asio::post(m_context, [this]() {sendMessage(); });
 }
@@ -305,6 +309,7 @@ void net::TCPClient::sendMessage()
 	if (!session)
 	{
 		m_outMessages.clear();
+
 		return;
 	}
 	if (!message)
@@ -322,9 +327,8 @@ void net::TCPClient::sendMessage()
 			{
 				if (!isNormalDisconnect(ec))
 					std::cout << "Error occured while writing message ... closing socket: " << formatTLSError(ec) << std::endl;
+				m_outMessages.clear();
 				disconnect();
-				if (newSize > 0)
-					boost::asio::post(m_context, [this]() {sendMessage(); });
 
 				return;
 			}
