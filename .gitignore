@@ -4,3 +4,8 @@
 # Visual Studio cache directory
 .vs/
 
+# TLS private keys and temporary signing artifacts (never commit!)
+*.key
+*.csr
+*.srl
+
