@@ -17,19 +17,19 @@ set(SOURCES
 	"src/TLSConfig.cpp"
 	)
 
-if (MSVC)
-	add_definitions(-D_WIN32_WINNT=0x0601)
-endif (MSVC)
-
 find_package(Boost REQUIRED) # Boost.Asio is header-only
-set(OPENSSL_USE_STATIC_LIBS TRUE)
-find_package(OpenSSL 3.5 REQUIRED)
+find_package(Threads REQUIRED)
+if(WIN32 AND NOT DEFINED OPENSSL_USE_STATIC_LIBS)
+	set(OPENSSL_USE_STATIC_LIBS TRUE)
+endif()
+find_package(OpenSSL 3.0 REQUIRED)
 
 add_library(Networking STATIC ${SOURCES} ${HEADERS})
 set_target_properties(Networking PROPERTIES LINKER_LANGUAGE CXX)
 target_include_directories(Networking PUBLIC "include" $ENV{BOOST_ROOT})
-target_link_libraries(Networking PUBLIC Boost::headers OpenSSL::SSL OpenSSL::Crypto)
+target_link_libraries(Networking PUBLIC Boost::headers Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
 if(WIN32)
+	target_compile_definitions(Networking PUBLIC _WIN32_WINNT=0x0601)
 	target_link_libraries(Networking PUBLIC crypt32 ws2_32)
 endif()
 

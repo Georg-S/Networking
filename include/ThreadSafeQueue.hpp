@@ -1,5 +1,7 @@
 #pragma once
 #include <deque>
+#include <memory>
+#include <mutex>
 
 
 template<typename T>
