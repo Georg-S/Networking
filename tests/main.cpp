@@ -478,6 +478,21 @@ static void testMaxMessageBodySizeEnforced()
 	std::cout << "[PASS] testMaxMessageBodySizeEnforced\n";
 }
 
+static void testUnresolvableHostReportsUnableToConnect()
+{
+	net::TCPClient client("nonexistent.invalid", kTestPort);
+	// Should not throw synchronously and should report failure via UNABLE_TO_CONNECT on the I/O thread
+	client.connectToServer();
+
+	auto msg = waitForClientMessage(client, std::chrono::seconds(10));
+	require(msg && msg->header.messageType == net::UNABLE_TO_CONNECT,
+		"unresolvable host should produce UNABLE_TO_CONNECT");
+	require(!client.isConnected(), "client should not be connected on DNS failure");
+
+	client.stop();
+	std::cout << "[PASS] testUnresolvableHostReportsUnableToConnect\n";
+}
+
 int main(int argc, char* argv[])
 {
 	try
@@ -517,6 +532,7 @@ int main(int argc, char* argv[])
 			net::TLSClientConfig{ certs.caCert() });
 		testAuthenticationTimeout();
 		testMaxMessageBodySizeEnforced();
+		testUnresolvableHostReportsUnableToConnect();
 
 		std::cout << "All NetworkingTest checks passed.\n";
 

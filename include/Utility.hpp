@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <functional>
@@ -38,6 +39,7 @@ namespace net
 			std::chrono::milliseconds timeout = std::chrono::milliseconds(500),
 			std::function<void()> onComplete = {});
 		bool isConnected() const;
+		void setConnected(bool connected);
 		bool isTls() const;
 		uint32_t id() const;
 		void setId(uint32_t id);
@@ -69,6 +71,7 @@ namespace net
 
 	private:
 		std::variant<tcp::socket, SSLStream> m_stream;
+		std::atomic<bool> m_connected{ false };
 	};
 
 	// Simply extends the base Session class with an authenticated flag

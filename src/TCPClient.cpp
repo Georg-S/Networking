@@ -21,8 +21,8 @@ void net::TCPClient::connectToServer()
 {
 	std::scoped_lock lock(m_lifecycleMutex);
 	stopImpl();
-	connect();
 	m_context.restart();
+	connect();
 	m_thread = std::thread([this]() {m_context.run(); });
 }
 
@@ -114,16 +114,28 @@ bool net::TCPClient::isConnected() const
 
 void net::TCPClient::connect()
 {
-	boost::system::error_code ec;
 	auto session = m_sslContext
 		? std::make_shared<Session>(tcp::socket(m_context), *m_sslContext)
 		: std::make_shared<Session>(tcp::socket(m_context));
-	auto resolver = tcp::resolver(m_context);
-	auto endPoints = resolver.resolve(m_ip, std::to_string(m_port), ec);
-	if (ec)
-		throw std::runtime_error("Unable to resolve ip(" + m_ip + ") error: " + std::string(ec.message()));
+	auto resolver = std::make_shared<tcp::resolver>(m_context);
+	const uint64_t connectionID = m_connectionID;
 
-	connectTo(endPoints, std::move(session));
+	resolver->async_resolve(m_ip, std::to_string(m_port),
+		[this, resolver, session, connectionID](const boost::system::error_code& ec, const tcp::resolver::results_type& endpoints)
+		{
+			if (!isCurrentConnectionID(connectionID))
+				return; // Stale completion from a previous connection
+
+			if (ec)
+			{
+				std::cout << "Unable to resolve host (" << m_ip << "): " << ec.message() << std::endl;
+				pushSystemMessage(UNABLE_TO_CONNECT);
+
+				return;
+			}
+
+			connectTo(endpoints, session);
+		});
 }
 
 void net::TCPClient::connectTo(const tcp::resolver::results_type& endpoints, std::shared_ptr<Session> session)
@@ -201,6 +213,7 @@ void net::TCPClient::performTLSHandshake(std::shared_ptr<Session> session, uint6
 
 void net::TCPClient::onConnected(std::shared_ptr<Session> session)
 {
+	session->setConnected(true);
 	{
 		std::scoped_lock lock(m_sessionMutex);
 		m_session = session;

@@ -314,6 +314,6 @@ namespace net
 	class ServerMessage : public Message
 	{
 	public:
-		uint32_t fromID;
+		uint32_t fromID = SERVER;
 	};
 }

@@ -5,12 +5,14 @@ using namespace net;
 net::Session::Session(tcp::socket socket, uint32_t id)
 	: m_id(id)
 	, m_stream(std::in_place_type<tcp::socket>, std::move(socket))
+	, m_connected(lowestLayer().is_open())
 {
 }
 
 net::Session::Session(tcp::socket socket, boost::asio::ssl::context& sslContext, uint32_t id)
 	: m_id(id)
 	, m_stream(std::in_place_type<SSLStream>, std::move(socket), sslContext)
+	, m_connected(lowestLayer().is_open())
 {
 }
 
@@ -21,6 +23,7 @@ net::Session::~Session()
 
 void net::Session::disconnect()
 {
+	m_connected.store(false);
 	auto& socket = lowestLayer();
 	if (socket.is_open())
 	{
@@ -34,7 +37,7 @@ void net::Session::asyncDisconnect(
 	std::chrono::milliseconds timeout,
 	std::function<void()> onComplete)
 {
-	if (!isTls() || !isConnected())
+	if (!isTls() || !m_connected.exchange(false))
 	{
 		disconnect();
 		if (onComplete)
@@ -72,7 +75,12 @@ void net::Session::asyncDisconnect(
 
 bool net::Session::isConnected() const
 {
-	return lowestLayer().is_open();
+	return m_connected.load();
+}
+
+void net::Session::setConnected(bool connected)
+{
+	m_connected.store(connected);
 }
 
 bool net::Session::isTls() const
