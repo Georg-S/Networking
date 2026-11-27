@@ -31,6 +31,7 @@ namespace
 	const test::TempCertBundle& getCertBundle()
 	{
 		static const test::TempCertBundle certs;
+
 		return certs;
 	}
 
@@ -642,11 +643,13 @@ int main(int argc, char* argv[])
 		catch (const std::exception& ex)
 		{
 			std::cerr << "[FAIL] " << ex.what() << "\n";
+
 			return 1;
 		}
 	}
 
 	doctest::Context context;
 	context.applyCommandLine(argc, argv);
+
 	return context.run();
 }
