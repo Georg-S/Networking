@@ -47,6 +47,13 @@ if(WIN32)
 	target_link_libraries(Networking PUBLIC crypt32 ws2_32)
 endif()
 
+if(NOT TARGET doctest::doctest)
+	add_library(doctest INTERFACE)
+	add_library(doctest::doctest ALIAS doctest)
+	target_include_directories(doctest INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/doctest")
+endif()
+include("${CMAKE_CURRENT_SOURCE_DIR}/third_party/doctest/doctest.cmake")
+
 option(NETWORKING_BUILD_TESTS "Build Networking test executables" OFF)
 if(NETWORKING_BUILD_TESTS)
 	add_executable(NetworkingTest
@@ -54,7 +61,7 @@ if(NETWORKING_BUILD_TESTS)
 		"tests/Certificate.hpp"
 		"tests/Certificate.cpp"
 	)
-	target_link_libraries(NetworkingTest PRIVATE Networking)
+	target_link_libraries(NetworkingTest PRIVATE Networking doctest::doctest)
 	set_target_properties(NetworkingTest PROPERTIES FOLDER "Tests")
-	add_test(NAME NetworkingTest COMMAND NetworkingTest)
+	doctest_discover_tests(NetworkingTest TEST_PREFIX "Networking.")
 endif()

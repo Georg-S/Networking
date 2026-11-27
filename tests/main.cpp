@@ -1,3 +1,6 @@
+#define DOCTEST_CONFIG_IMPLEMENT
+#include "doctest.h"
+
 #include <chrono>
 #include <cstdint>
 #include <iostream>
@@ -6,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "Certificate.hpp"
 #include "TCPClient.hpp"
@@ -19,475 +23,529 @@ namespace
 		BROADCAST_MSG,
 		PING
 	};
-}
 
-static constexpr uint16_t kTestPort = 45123;
-static constexpr auto kTimeout = std::chrono::seconds(5);
-static constexpr auto kPollInterval = std::chrono::milliseconds(5);
+	constexpr uint16_t kDefaultPort = 45123;
+	constexpr auto kTimeout = std::chrono::seconds(5);
+	constexpr auto kPollInterval = std::chrono::milliseconds(5);
 
-static void require(bool condition, const std::string& description)
-{
-	if (!condition)
-		throw std::runtime_error("Check failed: " + description);
-}
-
-static std::shared_ptr<net::ServerMessage> waitForServerMessage(net::TCPServer& server, std::chrono::milliseconds timeout = kTimeout)
-{
-	const auto deadline = std::chrono::steady_clock::now() + timeout;
-	while (std::chrono::steady_clock::now() < deadline)
+	const test::TempCertBundle& getCertBundle()
 	{
-		if (auto msg = server.getAndRemoveFirstMessage())
-			return msg;
-		std::this_thread::sleep_for(kPollInterval);
+		static const test::TempCertBundle certs;
+		return certs;
 	}
 
-	return nullptr;
-}
-
-static std::shared_ptr<net::Message> waitForClientMessage(net::TCPClient& client, std::chrono::milliseconds timeout = kTimeout)
-{
-	const auto deadline = std::chrono::steady_clock::now() + timeout;
-	while (std::chrono::steady_clock::now() < deadline)
+	std::shared_ptr<net::ServerMessage> waitForServerMessage(
+		net::TCPServer& server,
+		std::chrono::milliseconds timeout = kTimeout)
 	{
-		if (auto msg = client.getAndRemoveFirstMessage())
-			return msg;
-		std::this_thread::sleep_for(kPollInterval);
-	}
-
-	return nullptr;
-}
-
-static uint32_t connectAndAuthenticate(net::TCPServer& server, net::TCPClient& client, const std::string& token)
-{
-	client.connectToServer();
-
-	auto clientConn = waitForClientMessage(client);
-	require(clientConn && clientConn->header.messageType == net::NEW_CONNECTION,
-		"client should receive NEW_CONNECTION");
-	require(client.isConnected(), "client should report isConnected() == true");
-
-	auto serverConn = waitForServerMessage(server);
-	require(serverConn && serverConn->header.messageType == net::NEW_CONNECTION,
-		"server should receive NEW_CONNECTION");
-	const uint32_t clientId = serverConn->fromID;
-
-	net::DataBuffer authBuf;
-	authBuf.addDataToBuffer(token);
-	client.sendMessage(std::make_shared<net::Message>(net::SERVER, net::AUTHENTICATION, authBuf));
-
-	auto authMsg = waitForServerMessage(server);
-	require(authMsg && authMsg->header.messageType == net::AUTHENTICATION && authMsg->fromID == clientId,
-		"server should receive AUTHENTICATION from client");
-	auto receivedBuf = authMsg->getBodyAsDataBuffer();
-	std::string receivedToken;
-	receivedBuf.getDataFromBuffer(&receivedToken);
-	require(receivedToken == token, "authentication token should match");
-
-	server.setAuthenticated(clientId, true);
-	require(server.isAuthenticated(clientId), "client should be marked authenticated");
-
-	return clientId;
-}
-
-static void testInvalidServerIpThrows()
-{
-	bool threw = false;
-	try
-	{
-		net::TCPServer badServer("not-a-valid-ip", kTestPort, 1024);
-	}
-	catch (const std::invalid_argument&)
-	{
-		threw = true;
-	}
-	require(threw, "TCPServer with invalid IP should throw std::invalid_argument");
-	std::cout << "[PASS] testInvalidServerIpThrows\n";
-}
-
-static void testMissingTLSFilesThrow()
-{
-	bool serverThrew = false;
-	try
-	{
-		net::TLSServerConfig cfg{ "nonexistent_server.crt", "nonexistent_server.key" };
-		net::TCPServer tlsServer("127.0.0.1", kTestPort, 1024, cfg);
-	}
-	catch (const std::runtime_error& ex)
-	{
-		serverThrew = std::string(ex.what()).find("nonexistent_server.crt") != std::string::npos;
-	}
-	require(serverThrew, "TCPServer with missing TLS cert should throw runtime_error naming the path");
-
-	bool clientThrew = false;
-	try
-	{
-		net::TLSClientConfig cfg{ "nonexistent_ca.crt" };
-		net::TCPClient tlsClient("127.0.0.1", kTestPort, cfg);
-	}
-	catch (const std::runtime_error& ex)
-	{
-		clientThrew = std::string(ex.what()).find("nonexistent_ca.crt") != std::string::npos;
-	}
-	require(clientThrew, "TCPClient with missing TLS CA should throw runtime_error naming the path");
-
-	std::cout << "[PASS] testMissingTLSFilesThrow\n";
-}
-
-static void testEchoBroadcastAndReconnect(
-	const std::string& label,
-	std::optional<net::TLSServerConfig> serverTLS,
-	std::optional<net::TLSClientConfig> clientTLS)
-{
-	net::TCPServer server("127.0.0.1", kTestPort, 1024, std::move(serverTLS));
-	server.start();
-
-	net::TCPClient clientA("127.0.0.1", kTestPort, clientTLS);
-	net::TCPClient clientB("127.0.0.1", kTestPort, clientTLS);
-
-	const uint32_t idA = connectAndAuthenticate(server, clientA, "token-A");
-	const uint32_t idB = connectAndAuthenticate(server, clientB, "token-B");
-	require(idA != idB, "clients should receive distinct IDs");
-	require(server.getCountOfConnectedClients() == 2, "server should track 2 connected clients");
-
-	// 1) Round-trip echo with DataBuffer payload
-	{
-		net::DataBuffer payload;
-		payload.addDataToBuffer(std::string("hello networking"));
-		payload.addDataToBuffer(uint32_t{ 42 });
-		clientA.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
-
-		auto serverMsg = waitForServerMessage(server);
-		require(serverMsg && serverMsg->header.messageType == ECHO && serverMsg->fromID == idA,
-			"server should receive ECHO from client A");
-
-		auto reply = std::make_shared<net::Message>(idA, ECHO, serverMsg->getBodyAsDataBuffer());
-		server.sendMessage(reply);
-
-		auto clientReply = waitForClientMessage(clientA);
-		require(clientReply && clientReply->header.messageType == ECHO,
-			"client A should receive ECHO reply");
-		auto replyBuf = clientReply->getBodyAsDataBuffer();
-		std::string text;
-		uint32_t number = 0;
-		replyBuf.getDataFromBuffer(&text);
-		replyBuf.getDataFromBuffer(&number);
-		require(text == "hello networking" && number == 42, "echoed payload should match");
-	}
-
-	// 2) Broadcast with temporary initializer_list ignoreIDs (exercises bug fix 3.1)
-	{
-		net::DataBuffer bcastBuf;
-		bcastBuf.addDataToBuffer(std::string("broadcast-payload"));
-		server.broadcastMessage(std::make_shared<net::Message>(net::BROADCAST, BROADCAST_MSG, bcastBuf), { idA });
-
-		auto msgB = waitForClientMessage(clientB);
-		require(msgB && msgB->header.messageType == BROADCAST_MSG,
-			"client B should receive broadcast message");
-		auto bufB = msgB->getBodyAsDataBuffer();
-		std::string textB;
-		bufB.getDataFromBuffer(&textB);
-		require(textB == "broadcast-payload", "broadcast payload should match");
-
-		// Send a direct PING to client A and verify it arrives without a preceding broadcast
-		server.sendMessage(std::make_shared<net::Message>(idA, PING));
-		auto msgA = waitForClientMessage(clientA);
-		require(msgA && msgA->header.messageType == PING,
-			"client A should receive PING (and not the ignored broadcast)");
-	}
-
-	// 2b) Interleaved burst of queued messages to both clients (exercises per-session out-queues)
-	{
-		constexpr uint32_t kBurstCount = 20;
-		for (uint32_t i = 0; i < kBurstCount; ++i)
+		const auto deadline = std::chrono::steady_clock::now() + timeout;
+		while (std::chrono::steady_clock::now() < deadline)
 		{
-			net::DataBuffer bufA;
-			bufA.addDataToBuffer(i);
-			server.sendMessage(std::make_shared<net::Message>(idA, ECHO, bufA));
-
-			net::DataBuffer bufB;
-			bufB.addDataToBuffer(i + 1000);
-			server.sendMessage(std::make_shared<net::Message>(idB, ECHO, bufB));
+			if (auto msg = server.getAndRemoveFirstMessage())
+				return msg;
+			std::this_thread::sleep_for(kPollInterval);
 		}
 
-		for (uint32_t i = 0; i < kBurstCount; ++i)
-		{
-			auto mA = waitForClientMessage(clientA);
-			require(mA && mA->header.messageType == ECHO, "client A should receive burst ECHO");
-			uint32_t valA = 0;
-			mA->getBodyAsDataBuffer().getDataFromBuffer(&valA);
-			require(valA == i, "client A burst messages should arrive in FIFO order");
-
-			auto mB = waitForClientMessage(clientB);
-			require(mB && mB->header.messageType == ECHO, "client B should receive burst ECHO");
-			uint32_t valB = 0;
-			mB->getBodyAsDataBuffer().getDataFromBuffer(&valB);
-			require(valB == i + 1000, "client B burst messages should arrive in FIFO order");
-		}
+		return nullptr;
 	}
 
-	// 3) Disconnect client A and verify both client and server notifications
+	std::shared_ptr<net::Message> waitForClientMessage(
+		net::TCPClient& client,
+		std::chrono::milliseconds timeout = kTimeout)
 	{
+		const auto deadline = std::chrono::steady_clock::now() + timeout;
+		while (std::chrono::steady_clock::now() < deadline)
+		{
+			if (auto msg = client.getAndRemoveFirstMessage())
+				return msg;
+			std::this_thread::sleep_for(kPollInterval);
+		}
+
+		return nullptr;
+	}
+
+	uint32_t connectAndAuthenticate(
+		net::TCPServer& server,
+		net::TCPClient& client,
+		const std::string& token)
+	{
+		client.connectToServer();
+
+		auto clientConn = waitForClientMessage(client);
+		REQUIRE(clientConn != nullptr);
+		CHECK(clientConn->header.messageType == net::NEW_CONNECTION);
+		CHECK(client.isConnected());
+
+		auto serverConn = waitForServerMessage(server);
+		REQUIRE(serverConn != nullptr);
+		CHECK(serverConn->header.messageType == net::NEW_CONNECTION);
+		const uint32_t clientId = serverConn->fromID;
+
+		net::DataBuffer authBuf;
+		authBuf.addDataToBuffer(token);
+		client.sendMessage(std::make_shared<net::Message>(net::SERVER, net::AUTHENTICATION, authBuf));
+
+		auto authMsg = waitForServerMessage(server);
+		REQUIRE(authMsg != nullptr);
+		CHECK(authMsg->header.messageType == net::AUTHENTICATION);
+		CHECK(authMsg->fromID == clientId);
+
+		auto receivedBuf = authMsg->getBodyAsDataBuffer();
+		std::string receivedToken;
+		receivedBuf.getDataFromBuffer(&receivedToken);
+		CHECK(receivedToken == token);
+
+		server.setAuthenticated(clientId, true);
+		CHECK(server.isAuthenticated(clientId));
+
+		return clientId;
+	}
+
+	void runEchoBroadcastAndReconnect(
+		uint16_t port,
+		std::optional<net::TLSServerConfig> serverTLS,
+		std::optional<net::TLSClientConfig> clientTLS)
+	{
+		net::TCPServer server("127.0.0.1", port, 1024, std::move(serverTLS));
+		server.start();
+
+		net::TCPClient clientA("127.0.0.1", port, clientTLS);
+		net::TCPClient clientB("127.0.0.1", port, clientTLS);
+
+		const uint32_t idA = connectAndAuthenticate(server, clientA, "token-A");
+		const uint32_t idB = connectAndAuthenticate(server, clientB, "token-B");
+		CHECK(idA != idB);
+		CHECK(server.getCountOfConnectedClients() == 2);
+
+		// 1) Round-trip echo with DataBuffer payload
+		{
+			net::DataBuffer payload;
+			payload.addDataToBuffer(std::string("hello networking"));
+			payload.addDataToBuffer(uint32_t{ 42 });
+			clientA.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
+
+			auto serverMsg = waitForServerMessage(server);
+			REQUIRE(serverMsg != nullptr);
+			CHECK(serverMsg->header.messageType == ECHO);
+			CHECK(serverMsg->fromID == idA);
+
+			auto reply = std::make_shared<net::Message>(idA, ECHO, serverMsg->getBodyAsDataBuffer());
+			server.sendMessage(reply);
+
+			auto clientReply = waitForClientMessage(clientA);
+			REQUIRE(clientReply != nullptr);
+			CHECK(clientReply->header.messageType == ECHO);
+
+			auto replyBuf = clientReply->getBodyAsDataBuffer();
+			std::string text;
+			uint32_t number = 0;
+			replyBuf.getDataFromBuffer(&text);
+			replyBuf.getDataFromBuffer(&number);
+			CHECK(text == "hello networking");
+			CHECK(number == 42);
+		}
+
+		// 2) Broadcast with temporary initializer_list ignoreIDs
+		{
+			net::DataBuffer bcastBuf;
+			bcastBuf.addDataToBuffer(std::string("broadcast-payload"));
+			server.broadcastMessage(std::make_shared<net::Message>(net::BROADCAST, BROADCAST_MSG, bcastBuf), { idA });
+
+			auto msgB = waitForClientMessage(clientB);
+			REQUIRE(msgB != nullptr);
+			CHECK(msgB->header.messageType == BROADCAST_MSG);
+
+			auto bufB = msgB->getBodyAsDataBuffer();
+			std::string textB;
+			bufB.getDataFromBuffer(&textB);
+			CHECK(textB == "broadcast-payload");
+
+			// Direct PING to client A should arrive without a preceding broadcast
+			server.sendMessage(std::make_shared<net::Message>(idA, PING));
+			auto msgA = waitForClientMessage(clientA);
+			REQUIRE(msgA != nullptr);
+			CHECK(msgA->header.messageType == PING);
+		}
+
+		// 3) Interleaved burst of queued messages to both clients (exercises per-session out-queues)
+		{
+			constexpr uint32_t kBurstCount = 20;
+			for (uint32_t i = 0; i < kBurstCount; ++i)
+			{
+				net::DataBuffer bufA;
+				bufA.addDataToBuffer(i);
+				server.sendMessage(std::make_shared<net::Message>(idA, ECHO, bufA));
+
+				net::DataBuffer bufB;
+				bufB.addDataToBuffer(i + 1000);
+				server.sendMessage(std::make_shared<net::Message>(idB, ECHO, bufB));
+			}
+
+			for (uint32_t i = 0; i < kBurstCount; ++i)
+			{
+				auto mA = waitForClientMessage(clientA);
+				REQUIRE(mA != nullptr);
+				CHECK(mA->header.messageType == ECHO);
+				uint32_t valA = 0;
+				mA->getBodyAsDataBuffer().getDataFromBuffer(&valA);
+				CHECK(valA == i);
+
+				auto mB = waitForClientMessage(clientB);
+				REQUIRE(mB != nullptr);
+				CHECK(mB->header.messageType == ECHO);
+				uint32_t valB = 0;
+				mB->getBodyAsDataBuffer().getDataFromBuffer(&valB);
+				CHECK(valB == i + 1000);
+			}
+		}
+
+		// 4) Disconnect client A and verify both client and server notifications
+		{
+			clientA.stop();
+			CHECK_FALSE(clientA.isConnected());
+
+			auto clientClosedMsg = waitForClientMessage(clientA);
+			REQUIRE(clientClosedMsg != nullptr);
+			CHECK(clientClosedMsg->header.messageType == net::CONNECTION_CLOSED);
+
+			auto closedMsg = waitForServerMessage(server);
+			REQUIRE(closedMsg != nullptr);
+			CHECK(closedMsg->header.messageType == net::CONNECTION_CLOSED);
+			CHECK(closedMsg->fromID == idA);
+			CHECK(server.getCountOfConnectedClients() == 1);
+		}
+
+		// 5) Reconnect client A, re-authenticate, and exchange one more message
+		{
+			const uint32_t newIdA = connectAndAuthenticate(server, clientA, "token-A-reconnect");
+			CHECK(server.getCountOfConnectedClients() == 2);
+
+			net::DataBuffer payload;
+			payload.addDataToBuffer(std::string("after-reconnect"));
+			clientA.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
+
+			auto serverMsg = waitForServerMessage(server);
+			REQUIRE(serverMsg != nullptr);
+			CHECK(serverMsg->header.messageType == ECHO);
+			CHECK(serverMsg->fromID == newIdA);
+			server.sendMessage(std::make_shared<net::Message>(newIdA, ECHO, serverMsg->getBodyAsDataBuffer()));
+
+			auto clientReply = waitForClientMessage(clientA);
+			REQUIRE(clientReply != nullptr);
+			CHECK(clientReply->header.messageType == ECHO);
+
+			auto replyBuf = clientReply->getBodyAsDataBuffer();
+			std::string text;
+			replyBuf.getDataFromBuffer(&text);
+			CHECK(text == "after-reconnect");
+		}
+
+		// 6) Server-initiated disconnect of client B (exercises graceful TLS shutdown from server side)
+		{
+			server.disconnectClient(idB);
+
+			auto serverClosedMsg = waitForServerMessage(server);
+			REQUIRE(serverClosedMsg != nullptr);
+			CHECK(serverClosedMsg->header.messageType == net::CONNECTION_CLOSED);
+			CHECK(serverClosedMsg->fromID == idB);
+
+			auto clientClosedMsg = waitForClientMessage(clientB);
+			REQUIRE(clientClosedMsg != nullptr);
+			CHECK(clientClosedMsg->header.messageType == net::CONNECTION_CLOSED);
+			CHECK(server.getCountOfConnectedClients() == 1);
+		}
+
 		clientA.stop();
-		require(!clientA.isConnected(), "client A should report disconnected after stop()");
-
-		auto clientClosedMsg = waitForClientMessage(clientA);
-		require(clientClosedMsg && clientClosedMsg->header.messageType == net::CONNECTION_CLOSED,
-			"client A should receive CONNECTION_CLOSED");
-
-		auto closedMsg = waitForServerMessage(server);
-		require(closedMsg && closedMsg->header.messageType == net::CONNECTION_CLOSED && closedMsg->fromID == idA,
-			"server should receive CONNECTION_CLOSED for client A");
-		require(server.getCountOfConnectedClients() == 1, "server should track 1 connected client");
+		clientB.stop();
+		server.stop();
 	}
 
-	// 4) Reconnect client A, re-authenticate, and exchange one more message
+	void runServerStopAndRestart(
+		uint16_t port,
+		std::optional<net::TLSServerConfig> serverTLS,
+		std::optional<net::TLSClientConfig> clientTLS)
 	{
-		const uint32_t newIdA = connectAndAuthenticate(server, clientA, "token-A-reconnect");
-		require(server.getCountOfConnectedClients() == 2, "server should track 2 connected clients after reconnect");
-
-		net::DataBuffer payload;
-		payload.addDataToBuffer(std::string("after-reconnect"));
-		clientA.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
-
-		auto serverMsg = waitForServerMessage(server);
-		require(serverMsg && serverMsg->header.messageType == ECHO && serverMsg->fromID == newIdA,
-			"server should receive ECHO after reconnect");
-		server.sendMessage(std::make_shared<net::Message>(newIdA, ECHO, serverMsg->getBodyAsDataBuffer()));
-
-		auto clientReply = waitForClientMessage(clientA);
-		require(clientReply && clientReply->header.messageType == ECHO,
-			"client A should receive ECHO reply after reconnect");
-		auto replyBuf = clientReply->getBodyAsDataBuffer();
-		std::string text;
-		replyBuf.getDataFromBuffer(&text);
-		require(text == "after-reconnect", "post-reconnect echo payload should match");
-	}
-
-	// 5) Server-initiated disconnect of client B (exercises graceful TLS shutdown from server side)
-	{
-		server.disconnectClient(idB);
-
-		auto serverClosedMsg = waitForServerMessage(server);
-		require(serverClosedMsg && serverClosedMsg->header.messageType == net::CONNECTION_CLOSED && serverClosedMsg->fromID == idB,
-			"server should receive CONNECTION_CLOSED for disconnected client B");
-
-		auto clientClosedMsg = waitForClientMessage(clientB);
-		require(clientClosedMsg && clientClosedMsg->header.messageType == net::CONNECTION_CLOSED,
-			"client B should receive CONNECTION_CLOSED after server.disconnectClient()");
-		require(server.getCountOfConnectedClients() == 1, "server should track 1 connected client after disconnecting B");
-	}
-
-	clientA.stop();
-	clientB.stop();
-	server.stop();
-	std::cout << "[PASS] " << label << "\n";
-}
-
-static void testTLSNegativeCases(const test::TempCertBundle& certs)
-{
-	const net::TLSServerConfig validServerCfg{ certs.serverCert(), certs.serverKey() };
-	const net::TLSClientConfig validClientCfg{ certs.caCert() };
-
-	// 1) Client trusting a different CA should fail handshake with UNABLE_TO_CONNECT
-	{
-		net::TCPServer server("127.0.0.1", kTestPort, 1024, validServerCfg);
+		net::TCPServer server("127.0.0.1", port, 1024, std::move(serverTLS));
 		server.start();
 
-		net::TCPClient client("127.0.0.1", kTestPort, net::TLSClientConfig{ certs.otherCACert() });
-		client.connectToServer();
+		net::TCPClient client("127.0.0.1", port, clientTLS);
 
-		auto msg = waitForClientMessage(client);
-		require(msg && msg->header.messageType == net::UNABLE_TO_CONNECT,
-			"wrong CA should produce UNABLE_TO_CONNECT");
-		require(!client.isConnected(), "client with wrong CA should not be connected");
-		require(server.getCountOfConnectedClients() == 0, "server should not register failed TLS client");
+		// 1) Connect and echo on first run
+		{
+			const uint32_t id = connectAndAuthenticate(server, client, "run-1");
+			net::DataBuffer payload;
+			payload.addDataToBuffer(std::string("first-run"));
+			client.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
+
+			auto srvMsg = waitForServerMessage(server);
+			REQUIRE(srvMsg != nullptr);
+			CHECK(srvMsg->header.messageType == ECHO);
+			CHECK(srvMsg->fromID == id);
+			server.sendMessage(std::make_shared<net::Message>(id, ECHO, srvMsg->getBodyAsDataBuffer()));
+
+			auto reply = waitForClientMessage(client);
+			REQUIRE(reply != nullptr);
+			CHECK(reply->header.messageType == ECHO);
+		}
+
+		// 2) Stop server: client disconnects and port is closed
+		server.stop();
+		CHECK(server.getCountOfConnectedClients() == 0);
+		auto closedMsg = waitForClientMessage(client);
+		REQUIRE(closedMsg != nullptr);
+		CHECK(closedMsg->header.messageType == net::CONNECTION_CLOSED);
+
+		client.connectToServer();
+		auto unableMsg = waitForClientMessage(client);
+		REQUIRE(unableMsg != nullptr);
+		CHECK(unableMsg->header.messageType == net::UNABLE_TO_CONNECT);
+
+		// 3) Restart server and verify a new connection + echo works cleanly
+		server.start();
+		{
+			const uint32_t id = connectAndAuthenticate(server, client, "run-2");
+			net::DataBuffer payload;
+			payload.addDataToBuffer(std::string("second-run"));
+			client.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
+
+			auto srvMsg = waitForServerMessage(server);
+			REQUIRE(srvMsg != nullptr);
+			CHECK(srvMsg->header.messageType == ECHO);
+			CHECK(srvMsg->fromID == id);
+			server.sendMessage(std::make_shared<net::Message>(id, ECHO, srvMsg->getBodyAsDataBuffer()));
+
+			auto reply = waitForClientMessage(client);
+			REQUIRE(reply != nullptr);
+			CHECK(reply->header.messageType == ECHO);
+
+			auto buf = reply->getBodyAsDataBuffer();
+			std::string text;
+			buf.getDataFromBuffer(&text);
+			CHECK(text == "second-run");
+		}
 
 		client.stop();
 		server.stop();
-		std::cout << "[PASS] testTLSRejectsWrongCA\n";
+	}
+} // namespace
+
+TEST_CASE("Invalid server IP throws std::invalid_argument")
+{
+	CHECK_THROWS_AS(net::TCPServer("not-a-valid-ip", kDefaultPort, 1024), std::invalid_argument);
+}
+
+TEST_CASE("Missing TLS files throw std::runtime_error naming the path")
+{
+	SUBCASE("Server with missing certificate")
+	{
+		bool matchedPath = false;
+		try
+		{
+			net::TLSServerConfig cfg{ "nonexistent_server.crt", "nonexistent_server.key" };
+			net::TCPServer tlsServer("127.0.0.1", kDefaultPort, 1024, cfg);
+			FAIL("Expected std::runtime_error");
+		}
+		catch (const std::runtime_error& ex)
+		{
+			matchedPath = std::string(ex.what()).find("nonexistent_server.crt") != std::string::npos;
+		}
+		CHECK(matchedPath);
 	}
 
-	// 2) Server certificate signed by the right CA but without extendedKeyUsage=serverAuth should be rejected
+	SUBCASE("Client with missing CA certificate")
 	{
-		net::TLSServerConfig clientOnlyServerCfg{ certs.clientOnlyCert(), certs.clientOnlyKey() };
-		net::TCPServer server("127.0.0.1", kTestPort, 1024, clientOnlyServerCfg);
-		server.start();
-
-		net::TCPClient client("127.0.0.1", kTestPort, validClientCfg);
-		client.connectToServer();
-
-		auto msg = waitForClientMessage(client);
-		require(msg && msg->header.messageType == net::UNABLE_TO_CONNECT,
-			"cert without serverAuth should produce UNABLE_TO_CONNECT");
-		require(!client.isConnected(), "client should reject cert without serverAuth");
-		require(server.getCountOfConnectedClients() == 0, "server should not register rejected client");
-
-		client.stop();
-		server.stop();
-		std::cout << "[PASS] testTLSRejectsCertWithoutServerAuth\n";
-	}
-
-	// 3) Plain-TCP client connecting to a TLS server should be disconnected cleanly without registering
-	{
-		net::TCPServer server("127.0.0.1", kTestPort, 1024, validServerCfg);
-		server.start();
-
-		net::TCPClient plainClient("127.0.0.1", kTestPort);
-		plainClient.connectToServer();
-
-		auto connMsg = waitForClientMessage(plainClient);
-		require(connMsg && connMsg->header.messageType == net::NEW_CONNECTION,
-			"plain TCP connect completes at TCP layer");
-
-		// Send plain bytes; TLS server sees invalid ClientHello and closes the socket
-		plainClient.sendMessage(std::make_shared<net::Message>(net::SERVER, net::AUTHENTICATION));
-
-		auto closedMsg = waitForClientMessage(plainClient);
-		require(closedMsg && closedMsg->header.messageType == net::CONNECTION_CLOSED,
-			"TLS server should close plain-TCP client");
-		require(server.getCountOfConnectedClients() == 0, "TLS server should never register plain-TCP client");
-
-		plainClient.stop();
-		server.stop();
-		std::cout << "[PASS] testTLSRejectsPlainClient\n";
+		bool matchedPath = false;
+		try
+		{
+			net::TLSClientConfig cfg{ "nonexistent_ca.crt" };
+			net::TCPClient tlsClient("127.0.0.1", kDefaultPort, cfg);
+			FAIL("Expected std::runtime_error");
+		}
+		catch (const std::runtime_error& ex)
+		{
+			matchedPath = std::string(ex.what()).find("nonexistent_ca.crt") != std::string::npos;
+		}
+		CHECK(matchedPath);
 	}
 }
 
-static void testServerStopAndRestart(
-	const std::string& label,
-	std::optional<net::TLSServerConfig> serverTLS,
-	std::optional<net::TLSClientConfig> clientTLS)
+TEST_CASE("Plain TCP echo, broadcast, burst, and reconnect")
 {
-	net::TCPServer server("127.0.0.1", kTestPort, 1024, std::move(serverTLS));
+	runEchoBroadcastAndReconnect(45124, std::nullopt, std::nullopt);
+}
+
+TEST_CASE("TLS echo, broadcast, burst, and reconnect")
+{
+	const auto& certs = getCertBundle();
+	runEchoBroadcastAndReconnect(
+		45125,
+		net::TLSServerConfig{ certs.serverCert(), certs.serverKey() },
+		net::TLSClientConfig{ certs.caCert() });
+}
+
+TEST_CASE("TLS rejects client trusting wrong CA")
+{
+	constexpr uint16_t kPort = 45126;
+	const auto& certs = getCertBundle();
+
+	net::TCPServer server("127.0.0.1", kPort, 1024, net::TLSServerConfig{ certs.serverCert(), certs.serverKey() });
 	server.start();
 
-	net::TCPClient client("127.0.0.1", kTestPort, clientTLS);
-
-	// 1) Connect and echo on first run
-	{
-		const uint32_t id = connectAndAuthenticate(server, client, "run-1");
-		net::DataBuffer payload;
-		payload.addDataToBuffer(std::string("first-run"));
-		client.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
-
-		auto srvMsg = waitForServerMessage(server);
-		require(srvMsg && srvMsg->header.messageType == ECHO && srvMsg->fromID == id,
-			"server should receive ECHO on first run");
-		server.sendMessage(std::make_shared<net::Message>(id, ECHO, srvMsg->getBodyAsDataBuffer()));
-
-		auto reply = waitForClientMessage(client);
-		require(reply && reply->header.messageType == ECHO, "client should receive ECHO on first run");
-	}
-
-	// 2) Stop server: client disconnects and port is closed
-	server.stop();
-	require(server.getCountOfConnectedClients() == 0, "server should have 0 clients after stop()");
-	auto closedMsg = waitForClientMessage(client);
-	require(closedMsg && closedMsg->header.messageType == net::CONNECTION_CLOSED,
-		"client should receive CONNECTION_CLOSED when server stops");
-
+	net::TCPClient client("127.0.0.1", kPort, net::TLSClientConfig{ certs.otherCACert() });
 	client.connectToServer();
-	auto unableMsg = waitForClientMessage(client);
-	require(unableMsg && unableMsg->header.messageType == net::UNABLE_TO_CONNECT,
-		"connecting while server is stopped should fail with UNABLE_TO_CONNECT");
 
-	// 3) Restart server and verify a new connection + echo works cleanly
-	server.start();
-	{
-		const uint32_t id = connectAndAuthenticate(server, client, "run-2");
-		net::DataBuffer payload;
-		payload.addDataToBuffer(std::string("second-run"));
-		client.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
-
-		auto srvMsg = waitForServerMessage(server);
-		require(srvMsg && srvMsg->header.messageType == ECHO && srvMsg->fromID == id,
-			"server should receive ECHO after restart");
-		server.sendMessage(std::make_shared<net::Message>(id, ECHO, srvMsg->getBodyAsDataBuffer()));
-
-		auto reply = waitForClientMessage(client);
-		require(reply && reply->header.messageType == ECHO, "client should receive ECHO after restart");
-		auto buf = reply->getBodyAsDataBuffer();
-		std::string text;
-		buf.getDataFromBuffer(&text);
-		require(text == "second-run", "echo payload after restart should match");
-	}
+	auto msg = waitForClientMessage(client);
+	REQUIRE(msg != nullptr);
+	CHECK(msg->header.messageType == net::UNABLE_TO_CONNECT);
+	CHECK_FALSE(client.isConnected());
+	CHECK(server.getCountOfConnectedClients() == 0);
 
 	client.stop();
 	server.stop();
-	std::cout << "[PASS] " << label << "\n";
 }
 
-static void testAuthenticationTimeout()
+TEST_CASE("TLS rejects server certificate without serverAuth")
 {
-	net::TCPServer server("127.0.0.1", kTestPort, 1024);
+	constexpr uint16_t kPort = 45127;
+	const auto& certs = getCertBundle();
+
+	net::TCPServer server("127.0.0.1", kPort, 1024, net::TLSServerConfig{ certs.clientOnlyCert(), certs.clientOnlyKey() });
+	server.start();
+
+	net::TCPClient client("127.0.0.1", kPort, net::TLSClientConfig{ certs.caCert() });
+	client.connectToServer();
+
+	auto msg = waitForClientMessage(client);
+	REQUIRE(msg != nullptr);
+	CHECK(msg->header.messageType == net::UNABLE_TO_CONNECT);
+	CHECK_FALSE(client.isConnected());
+	CHECK(server.getCountOfConnectedClients() == 0);
+
+	client.stop();
+	server.stop();
+}
+
+TEST_CASE("TLS server rejects plain-TCP client")
+{
+	constexpr uint16_t kPort = 45128;
+	const auto& certs = getCertBundle();
+
+	net::TCPServer server("127.0.0.1", kPort, 1024, net::TLSServerConfig{ certs.serverCert(), certs.serverKey() });
+	server.start();
+
+	net::TCPClient plainClient("127.0.0.1", kPort);
+	plainClient.connectToServer();
+
+	auto connMsg = waitForClientMessage(plainClient);
+	REQUIRE(connMsg != nullptr);
+	CHECK(connMsg->header.messageType == net::NEW_CONNECTION);
+
+	// Send plain bytes; TLS server sees invalid ClientHello and closes the socket
+	plainClient.sendMessage(std::make_shared<net::Message>(net::SERVER, net::AUTHENTICATION));
+
+	auto closedMsg = waitForClientMessage(plainClient);
+	REQUIRE(closedMsg != nullptr);
+	CHECK(closedMsg->header.messageType == net::CONNECTION_CLOSED);
+	CHECK(server.getCountOfConnectedClients() == 0);
+
+	plainClient.stop();
+	server.stop();
+}
+
+TEST_CASE("Plain TCP server stop and restart")
+{
+	runServerStopAndRestart(45129, std::nullopt, std::nullopt);
+}
+
+TEST_CASE("TLS server stop and restart")
+{
+	const auto& certs = getCertBundle();
+	runServerStopAndRestart(
+		45130,
+		net::TLSServerConfig{ certs.serverCert(), certs.serverKey() },
+		net::TLSClientConfig{ certs.caCert() });
+}
+
+TEST_CASE("Unauthenticated client is disconnected after timeout")
+{
+	constexpr uint16_t kPort = 45131;
+
+	net::TCPServer server("127.0.0.1", kPort, 1024);
 	server.setAuthenticationTimeout(std::chrono::milliseconds(150));
 	server.start();
 
-	net::TCPClient client("127.0.0.1", kTestPort);
+	net::TCPClient client("127.0.0.1", kPort);
 	client.connectToServer();
 
 	auto clientConn = waitForClientMessage(client);
-	require(clientConn && clientConn->header.messageType == net::NEW_CONNECTION,
-		"client should connect before auth timeout");
+	REQUIRE(clientConn != nullptr);
+	CHECK(clientConn->header.messageType == net::NEW_CONNECTION);
+
 	auto serverConn = waitForServerMessage(server);
-	require(serverConn && serverConn->header.messageType == net::NEW_CONNECTION,
-		"server should register connection before auth timeout");
+	REQUIRE(serverConn != nullptr);
+	CHECK(serverConn->header.messageType == net::NEW_CONNECTION);
 
 	// Do NOT send AUTHENTICATION; server should kick the idle session after ~150 ms
 	auto serverClosed = waitForServerMessage(server, std::chrono::seconds(2));
-	require(serverClosed && serverClosed->header.messageType == net::CONNECTION_CLOSED
-		&& serverClosed->fromID == serverConn->fromID,
-		"server should close unauthenticated session on timeout");
+	REQUIRE(serverClosed != nullptr);
+	CHECK(serverClosed->header.messageType == net::CONNECTION_CLOSED);
+	CHECK(serverClosed->fromID == serverConn->fromID);
 
 	auto clientClosed = waitForClientMessage(client, std::chrono::seconds(2));
-	require(clientClosed && clientClosed->header.messageType == net::CONNECTION_CLOSED,
-		"client should receive CONNECTION_CLOSED after auth timeout");
-	require(server.getCountOfConnectedClients() == 0, "server should have 0 clients after auth timeout");
+	REQUIRE(clientClosed != nullptr);
+	CHECK(clientClosed->header.messageType == net::CONNECTION_CLOSED);
+	CHECK(server.getCountOfConnectedClients() == 0);
 
 	client.stop();
 	server.stop();
-	std::cout << "[PASS] testAuthenticationTimeout\n";
 }
 
-static void testMaxMessageBodySizeEnforced()
+TEST_CASE("Max message body size enforced")
 {
-	// 1) Server allows per-message-type override (ECHO up to 256) but rejects other types over default (64)
+	SUBCASE("Server enforces default limit and per-message-type override")
 	{
-		net::TCPServer server("127.0.0.1", kTestPort, 1024);
+		constexpr uint16_t kPort = 45132;
+
+		net::TCPServer server("127.0.0.1", kPort, 1024);
 		server.setMaxMessageBodySize(64);
 		server.setMaxMessageBodySize(ECHO, 256);
 		server.start();
 
-		net::TCPClient client("127.0.0.1", kTestPort);
+		net::TCPClient client("127.0.0.1", kPort);
 		const uint32_t id = connectAndAuthenticate(server, client, "auth-ok");
 
 		// 128-byte ECHO is allowed by the per-type override
 		std::vector<std::byte> medium(128, std::byte{ 0x42 });
 		client.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, medium));
 		auto allowedMsg = waitForServerMessage(server);
-		require(allowedMsg && allowedMsg->header.messageType == ECHO && allowedMsg->bodySize() == 128,
-			"server should allow ECHO within per-message-type override");
+		REQUIRE(allowedMsg != nullptr);
+		CHECK(allowedMsg->header.messageType == ECHO);
+		CHECK(allowedMsg->bodySize() == 128);
 
 		// 128-byte BROADCAST_MSG exceeds default 64-byte limit and is rejected
 		client.sendMessage(std::make_shared<net::Message>(net::SERVER, BROADCAST_MSG, medium));
 
 		auto serverClosed = waitForServerMessage(server);
-		require(serverClosed && serverClosed->header.messageType == net::CONNECTION_CLOSED && serverClosed->fromID == id,
-			"server should disconnect client sending oversized message");
+		REQUIRE(serverClosed != nullptr);
+		CHECK(serverClosed->header.messageType == net::CONNECTION_CLOSED);
+		CHECK(serverClosed->fromID == id);
+
 		auto clientClosed = waitForClientMessage(client);
-		require(clientClosed && clientClosed->header.messageType == net::CONNECTION_CLOSED,
-			"client should be disconnected after sending oversized message");
+		REQUIRE(clientClosed != nullptr);
+		CHECK(clientClosed->header.messageType == net::CONNECTION_CLOSED);
 
 		client.stop();
 		server.stop();
 	}
 
-	// 2) Client rejects oversized message from server
+	SUBCASE("Client disconnects when receiving oversized message from server")
 	{
-		net::TCPServer server("127.0.0.1", kTestPort, 1024);
+		constexpr uint16_t kPort = 45133;
+
+		net::TCPServer server("127.0.0.1", kPort, 1024);
 		server.start();
 
-		net::TCPClient client("127.0.0.1", kTestPort);
+		net::TCPClient client("127.0.0.1", kPort);
 		client.setMaxMessageBodySize(64);
 		const uint32_t id = connectAndAuthenticate(server, client, "auth-ok");
 
@@ -495,79 +553,80 @@ static void testMaxMessageBodySizeEnforced()
 		server.sendMessage(std::make_shared<net::Message>(id, ECHO, oversized));
 
 		auto clientClosed = waitForClientMessage(client);
-		require(clientClosed && clientClosed->header.messageType == net::CONNECTION_CLOSED,
-			"client should disconnect when receiving oversized message");
+		REQUIRE(clientClosed != nullptr);
+		CHECK(clientClosed->header.messageType == net::CONNECTION_CLOSED);
+
 		auto serverClosed = waitForServerMessage(server);
-		require(serverClosed && serverClosed->header.messageType == net::CONNECTION_CLOSED && serverClosed->fromID == id,
-			"server should see client disconnect after oversized message");
+		REQUIRE(serverClosed != nullptr);
+		CHECK(serverClosed->header.messageType == net::CONNECTION_CLOSED);
+		CHECK(serverClosed->fromID == id);
 
 		client.stop();
 		server.stop();
 	}
-
-	std::cout << "[PASS] testMaxMessageBodySizeEnforced\n";
 }
 
-static void testUnresolvableHostReportsUnableToConnect()
+TEST_CASE("Unresolvable host reports UNABLE_TO_CONNECT")
 {
-	net::TCPClient client("nonexistent.invalid", kTestPort);
+	net::TCPClient client("nonexistent.invalid", 45134);
 	// Should not throw synchronously and should report failure via UNABLE_TO_CONNECT on the I/O thread
 	client.connectToServer();
 
 	auto msg = waitForClientMessage(client, std::chrono::seconds(10));
-	require(msg && msg->header.messageType == net::UNABLE_TO_CONNECT,
-		"unresolvable host should produce UNABLE_TO_CONNECT");
-	require(!client.isConnected(), "client should not be connected on DNS failure");
+	REQUIRE(msg != nullptr);
+	CHECK(msg->header.messageType == net::UNABLE_TO_CONNECT);
+	CHECK_FALSE(client.isConnected());
 
 	client.stop();
-	std::cout << "[PASS] testUnresolvableHostReportsUnableToConnect\n";
 }
 
-static void testMaxAllowedConnections(const test::TempCertBundle& certs)
+TEST_CASE("Max allowed connections enforced")
 {
-	net::TLSServerConfig srvCfg{ certs.serverCert(), certs.serverKey() };
-	net::TLSClientConfig cliCfg{ certs.caCert() };
+	constexpr uint16_t kPort = 45135;
+	const auto& certs = getCertBundle();
+	const net::TLSServerConfig srvCfg{ certs.serverCert(), certs.serverKey() };
+	const net::TLSClientConfig cliCfg{ certs.caCert() };
 
-	net::TCPServer server("127.0.0.1", kTestPort, 1024, srvCfg);
+	net::TCPServer server("127.0.0.1", kPort, 1024, srvCfg);
 	server.setMaxAllowedConnections(1);
 	server.start();
 
-	net::TCPClient clientA("127.0.0.1", kTestPort, cliCfg);
+	net::TCPClient clientA("127.0.0.1", kPort, cliCfg);
 	const uint32_t idA = connectAndAuthenticate(server, clientA, "first");
-	require(server.getCountOfConnectedClients() == 1, "server should have 1 client");
+	CHECK(server.getCountOfConnectedClients() == 1);
 
 	// Second client should be denied while limit (1) is full
-	net::TCPClient clientB("127.0.0.1", kTestPort, cliCfg);
+	net::TCPClient clientB("127.0.0.1", kPort, cliCfg);
 	clientB.connectToServer();
 	auto deniedMsg = waitForClientMessage(clientB);
-	require(deniedMsg && deniedMsg->header.messageType == net::UNABLE_TO_CONNECT,
-		"second client should be denied when maxAllowedConnections is reached");
-	require(!clientB.isConnected(), "denied client should not be connected");
-	require(server.getCountOfConnectedClients() == 1, "server should still have 1 client");
+	REQUIRE(deniedMsg != nullptr);
+	CHECK(deniedMsg->header.messageType == net::UNABLE_TO_CONNECT);
+	CHECK_FALSE(clientB.isConnected());
+	CHECK(server.getCountOfConnectedClients() == 1);
 
 	// Once first client disconnects, second client should be allowed
 	clientA.stop();
 	auto closedA = waitForServerMessage(server);
-	require(closedA && closedA->header.messageType == net::CONNECTION_CLOSED && closedA->fromID == idA,
-		"server should receive CONNECTION_CLOSED for first client");
+	REQUIRE(closedA != nullptr);
+	CHECK(closedA->header.messageType == net::CONNECTION_CLOSED);
+	CHECK(closedA->fromID == idA);
 
 	connectAndAuthenticate(server, clientB, "second");
-	require(server.getCountOfConnectedClients() == 1, "server should accept second client after slot frees");
+	CHECK(server.getCountOfConnectedClients() == 1);
 
 	clientB.stop();
 	server.stop();
-	std::cout << "[PASS] testMaxAllowedConnections\n";
 }
 
 int main(int argc, char* argv[])
 {
-	try
+	// Optional mode for manual/scripted TLS server testing (e.g. with openssl s_client):
+	//   NetworkingTest --tls-server <certFile> <keyFile> [port] [durationSeconds]
+	if (argc >= 4 && std::string(argv[1]) == "--tls-server")
 	{
-		// Optional mode for manual/scripted TLS server testing (e.g. with openssl s_client):
-		//   NetworkingTest --tls-server <certFile> <keyFile> [port] [durationSeconds]
-		if (argc >= 4 && std::string(argv[1]) == "--tls-server")
+		try
 		{
-			const uint16_t port = (argc >= 5) ? static_cast<uint16_t>(std::stoi(argv[4])) : kTestPort;
+			const uint16_t port = (argc >= 5) ? static_cast<uint16_t>(std::stoi(argv[4])) : kDefaultPort;
 			const int durationSec = (argc >= 6) ? std::stoi(argv[5]) : 10;
 
 			net::TLSServerConfig tlsCfg{ argv[2], argv[3] };
@@ -580,35 +639,14 @@ int main(int argc, char* argv[])
 
 			return 0;
 		}
-
-		testInvalidServerIpThrows();
-		testMissingTLSFilesThrow();
-		testEchoBroadcastAndReconnect("testPlainTCPEchoBroadcastAndReconnect", std::nullopt, std::nullopt);
-
-		test::TempCertBundle certs;
-		testEchoBroadcastAndReconnect(
-			"testTLSEchoBroadcastAndReconnect",
-			net::TLSServerConfig{ certs.serverCert(), certs.serverKey() },
-			net::TLSClientConfig{ certs.caCert() });
-		testTLSNegativeCases(certs);
-		testServerStopAndRestart("testPlainTCPServerStopAndRestart", std::nullopt, std::nullopt);
-		testServerStopAndRestart(
-			"testTLSServerStopAndRestart",
-			net::TLSServerConfig{ certs.serverCert(), certs.serverKey() },
-			net::TLSClientConfig{ certs.caCert() });
-		testAuthenticationTimeout();
-		testMaxMessageBodySizeEnforced();
-		testUnresolvableHostReportsUnableToConnect();
-		testMaxAllowedConnections(certs);
-
-		std::cout << "All NetworkingTest checks passed.\n";
-
-		return 0;
+		catch (const std::exception& ex)
+		{
+			std::cerr << "[FAIL] " << ex.what() << "\n";
+			return 1;
+		}
 	}
-	catch (const std::exception& ex)
-	{
-		std::cerr << "[FAIL] " << ex.what() << "\n";
 
-		return 1;
-	}
+	doctest::Context context;
+	context.applyCommandLine(argc, argv);
+	return context.run();
 }
