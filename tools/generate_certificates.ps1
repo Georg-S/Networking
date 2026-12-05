@@ -62,8 +62,8 @@ $srvCrt = Join-Path $outPath "server.crt"
 $caSrl = Join-Path $outPath "ca.srl"
 
 if (-not $RenewServerOnly) {
-    Write-Host "1/3 Generating private CA ($CaCommonName, $CaDays days)..."
-    & $opensslExe req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc `
+    Write-Host "1/3 Generating post-quantum (ML-DSA-65) private CA ($CaCommonName, $CaDays days)..."
+    & $opensslExe req -x509 -newkey ML-DSA-65 -noenc `
         -keyout $caKey -out $caCrt -days $CaDays `
         -subj "/CN=$CaCommonName" `
         -addext "basicConstraints=critical,CA:TRUE" `
@@ -77,8 +77,8 @@ else {
     Write-Host "1/3 Reusing existing CA in $outPath..."
 }
 
-Write-Host "2/3 Generating server key and signing request ($ServerCommonName)..."
-& $opensslExe req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc `
+Write-Host "2/3 Generating post-quantum (ML-DSA-65) server key and signing request ($ServerCommonName)..."
+& $opensslExe req -new -newkey ML-DSA-65 -noenc `
     -keyout $srvKey -out $srvCsr `
     -subj "/CN=$ServerCommonName" `
     -addext "subjectAltName=DNS:localhost" `

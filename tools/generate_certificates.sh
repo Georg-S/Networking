@@ -65,8 +65,8 @@ SRV_CRT="$OUT_PATH/server.crt"
 CA_SRL="$OUT_PATH/ca.srl"
 
 if [[ "$RENEW_SERVER_ONLY" -eq 0 ]]; then
-    echo "1/3 Generating private CA ($CA_CN, $CA_DAYS days)..."
-    "$OPENSSL_BIN" req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+    echo "1/3 Generating post-quantum (ML-DSA-65) private CA ($CA_CN, $CA_DAYS days)..."
+    "$OPENSSL_BIN" req -x509 -newkey ML-DSA-65 -noenc \
         -keyout "$CA_KEY" -out "$CA_CRT" -days "$CA_DAYS" \
         -subj "/CN=$CA_CN" \
         -addext "basicConstraints=critical,CA:TRUE" \
@@ -80,8 +80,8 @@ else
     echo "1/3 Reusing existing CA in $OUT_PATH..."
 fi
 
-echo "2/3 Generating server key and signing request ($SERVER_CN)..."
-"$OPENSSL_BIN" req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+echo "2/3 Generating post-quantum (ML-DSA-65) server key and signing request ($SERVER_CN)..."
+"$OPENSSL_BIN" req -new -newkey ML-DSA-65 -noenc \
     -keyout "$SRV_KEY" -out "$SRV_CSR" \
     -subj "/CN=$SERVER_CN" \
     -addext "subjectAltName=DNS:localhost" \

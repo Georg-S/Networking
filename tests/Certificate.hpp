@@ -18,6 +18,8 @@ namespace test
 		std::filesystem::path otherCACert() const;
 		std::filesystem::path clientOnlyCert() const;
 		std::filesystem::path clientOnlyKey() const;
+		std::filesystem::path classicalCert() const;
+		std::filesystem::path classicalKey() const;
 
 	private:
 		std::filesystem::path m_dir;

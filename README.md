@@ -1,11 +1,11 @@
 # Networking
 
-A C++17 TCP networking library built on Boost.Asio with optional **TLS 1.3** support (OpenSSL 3.0+).
+A C++17 TCP networking library built on Boost.Asio with optional **Post-Quantum TLS 1.3** support (OpenSSL 3.5+).
 
 ## Requirements
 - C++17 compiler (MSVC, GCC, Clang)
 - Boost.Asio headers (`BOOST_ROOT` or system Boost)
-- OpenSSL 3.0+ (`OPENSSL_ROOT_DIR` or system OpenSSL; linked statically by default on Windows, dynamically on Linux/macOS)
+- OpenSSL 3.5+ (`OPENSSL_ROOT_DIR` or system OpenSSL; linked statically by default on Windows, dynamically on Linux/macOS)
 - CMake 3.21+
 
 ## Usage
@@ -44,6 +44,10 @@ tlsClient.connectToServer();
 
 ### Security notes
 - TLS mode enforces **TLS 1.3 minimum** with compression and renegotiation disabled; plain-TCP clients connecting to a TLS server are rejected during the handshake (5 s timeout).
+- **Post-Quantum Cryptography:**
+  - **Key exchange:** enforced hybrid PQ groups (`X25519MLKEM768:SecP384r1MLKEM1024`, combining classical ECC with NIST FIPS 203 ML-KEM).
+  - **Certificates & signatures:** enforced NIST FIPS 204 ML-DSA (`mldsa65:mldsa87`); classical RSA/ECDSA certificates are rejected.
+  - **Traffic encryption:** TLS 1.3 `AES-256-GCM` / `ChaCha20-Poly1305`.
 - The client verifies the server certificate chain and `extendedKeyUsage=serverAuth` against `ca.crt` without hostname verification. This is safe **because the CA is private** — only certificates signed by your `ca.key` are trusted. Keep `ca.key` strictly for signing server certificates.
 
 ## Certificates

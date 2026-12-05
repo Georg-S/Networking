@@ -619,6 +619,27 @@ TEST_CASE("Max allowed connections enforced")
 	server.stop();
 }
 
+TEST_CASE("TLS rejects classical ECDSA server certificate")
+{
+	constexpr uint16_t kPort = 45136;
+	const auto& certs = getCertBundle();
+
+	net::TCPServer server("127.0.0.1", kPort, 1024, net::TLSServerConfig{ certs.classicalCert(), certs.classicalKey() });
+	server.start();
+
+	net::TCPClient client("127.0.0.1", kPort, net::TLSClientConfig{ certs.caCert() });
+	client.connectToServer();
+
+	auto msg = waitForClientMessage(client);
+	REQUIRE(msg != nullptr);
+	CHECK(msg->header.messageType == net::UNABLE_TO_CONNECT);
+	CHECK_FALSE(client.isConnected());
+	CHECK(server.getCountOfConnectedClients() == 0);
+
+	client.stop();
+	server.stop();
+}
+
 int main(int argc, char* argv[])
 {
 	// Optional mode for manual/scripted TLS server testing (e.g. with openssl s_client):

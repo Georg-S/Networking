@@ -49,7 +49,8 @@ static X509Ptr createCertificate(
 	long serial,
 	X509* issuerCert,
 	EVP_PKEY* issuerKey,
-	const std::vector<std::pair<int, const char*>>& extensions)
+	const std::vector<std::pair<int, const char*>>& extensions,
+	const EVP_MD* signDigest = nullptr)
 {
 	X509Ptr cert(X509_new());
 	requireCertOp(cert != nullptr, "X509_new failed");
@@ -69,9 +70,17 @@ static X509Ptr createCertificate(
 	for (const auto& [nid, value] : extensions)
 		addExtension(cert.get(), issuerCert, nid, value);
 
-	requireCertOp(X509_sign(cert.get(), issuerKey ? issuerKey : subjectKey, EVP_sha256()) > 0, "X509_sign failed");
+	requireCertOp(X509_sign(cert.get(), issuerKey ? issuerKey : subjectKey, signDigest) > 0, "X509_sign failed");
 
 	return cert;
+}
+
+static EVPKeyPtr generateMLDSA65Key()
+{
+	EVPKeyPtr key(EVP_PKEY_Q_keygen(nullptr, nullptr, "ML-DSA-65"));
+	requireCertOp(key != nullptr, "failed to generate ML-DSA-65 key");
+
+	return key;
 }
 
 static void writeCertPEM(const std::filesystem::path& path, X509* cert)
@@ -95,18 +104,16 @@ test::TempCertBundle::TempCertBundle()
 	m_dir = std::filesystem::temp_directory_path() / ("NetworkingTestCerts_" + std::to_string(stamp));
 	std::filesystem::create_directories(m_dir);
 
-	// 1) Primary test CA
-	EVPKeyPtr caKey(EVP_EC_gen("P-256"));
-	requireCertOp(caKey != nullptr, "failed to generate CA key");
+	// 1) Primary post-quantum test CA (ML-DSA-65)
+	EVPKeyPtr caKey = generateMLDSA65Key();
 	X509Ptr caCertObj = createCertificate(caKey.get(), "NetworkingTest CA", 1, nullptr, nullptr, {
 		{ NID_basic_constraints, "critical,CA:TRUE" },
 		{ NID_key_usage, "critical,keyCertSign,cRLSign" }
 	});
 	writeCertPEM(caCert(), caCertObj.get());
 
-	// 2) Valid server certificate signed by primary CA (with serverAuth)
-	EVPKeyPtr serverKeyObj(EVP_EC_gen("P-256"));
-	requireCertOp(serverKeyObj != nullptr, "failed to generate server key");
+	// 2) Valid post-quantum server certificate signed by primary CA (with serverAuth)
+	EVPKeyPtr serverKeyObj = generateMLDSA65Key();
 	X509Ptr serverCertObj = createCertificate(serverKeyObj.get(), "NetworkingTest Server", 2, caCertObj.get(), caKey.get(), {
 		{ NID_key_usage, "critical,digitalSignature" },
 		{ NID_ext_key_usage, "serverAuth" }
@@ -115,8 +122,7 @@ test::TempCertBundle::TempCertBundle()
 	writeKeyPEM(serverKey(), serverKeyObj.get());
 
 	// 3) Unrelated second CA (for wrong-CA negative test)
-	EVPKeyPtr otherCAKey(EVP_EC_gen("P-256"));
-	requireCertOp(otherCAKey != nullptr, "failed to generate other CA key");
+	EVPKeyPtr otherCAKey = generateMLDSA65Key();
 	X509Ptr otherCACertObj = createCertificate(otherCAKey.get(), "Other CA", 3, nullptr, nullptr, {
 		{ NID_basic_constraints, "critical,CA:TRUE" },
 		{ NID_key_usage, "critical,keyCertSign,cRLSign" }
@@ -124,14 +130,23 @@ test::TempCertBundle::TempCertBundle()
 	writeCertPEM(otherCACert(), otherCACertObj.get());
 
 	// 4) Certificate signed by primary CA, but clientAuth-only (no serverAuth)
-	EVPKeyPtr clientOnlyKeyObj(EVP_EC_gen("P-256"));
-	requireCertOp(clientOnlyKeyObj != nullptr, "failed to generate client-only key");
+	EVPKeyPtr clientOnlyKeyObj = generateMLDSA65Key();
 	X509Ptr clientOnlyCertObj = createCertificate(clientOnlyKeyObj.get(), "Client Only", 4, caCertObj.get(), caKey.get(), {
 		{ NID_key_usage, "critical,digitalSignature" },
 		{ NID_ext_key_usage, "clientAuth" }
 	});
 	writeCertPEM(clientOnlyCert(), clientOnlyCertObj.get());
 	writeKeyPEM(clientOnlyKey(), clientOnlyKeyObj.get());
+
+	// 5) Classical ECDSA P-256 server cert signed by primary CA (for PQ-only negative test)
+	EVPKeyPtr classicalKeyObj(EVP_EC_gen("P-256"));
+	requireCertOp(classicalKeyObj != nullptr, "failed to generate classical ECDSA key");
+	X509Ptr classicalCertObj = createCertificate(classicalKeyObj.get(), "Classical Server", 5, caCertObj.get(), caKey.get(), {
+		{ NID_key_usage, "critical,digitalSignature" },
+		{ NID_ext_key_usage, "serverAuth" }
+	});
+	writeCertPEM(classicalCert(), classicalCertObj.get());
+	writeKeyPEM(classicalKey(), classicalKeyObj.get());
 }
 
 test::TempCertBundle::~TempCertBundle()
@@ -173,4 +188,14 @@ std::filesystem::path test::TempCertBundle::clientOnlyCert() const
 std::filesystem::path test::TempCertBundle::clientOnlyKey() const
 {
 	return m_dir / "client_only.key";
+}
+
+std::filesystem::path test::TempCertBundle::classicalCert() const
+{
+	return m_dir / "classical.crt";
+}
+
+std::filesystem::path test::TempCertBundle::classicalKey() const
+{
+	return m_dir / "classical.key";
 }

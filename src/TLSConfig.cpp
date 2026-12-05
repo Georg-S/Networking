@@ -62,6 +62,14 @@ static void applyHardenedTLS13Options(boost::asio::ssl::context& context)
 
 	if (SSL_CTX_set_min_proto_version(context.native_handle(), TLS1_3_VERSION) != 1)
 		throw std::runtime_error("Failed to enforce TLS 1.3 minimum version: " + popLastOpenSSLError());
+
+	// Enforce hybrid post-quantum key exchange (classical + NIST ML-KEM) so peers cannot downgrade to classical-only KEX
+	if (SSL_CTX_set1_groups_list(context.native_handle(), "X25519MLKEM768:SecP384r1MLKEM1024") != 1)
+		throw std::runtime_error("Failed to enforce post-quantum TLS key exchange groups: " + popLastOpenSSLError());
+
+	// Enforce NIST FIPS 204 post-quantum handshake and certificate signatures
+	if (SSL_CTX_set1_sigalgs_list(context.native_handle(), "mldsa65:mldsa87") != 1)
+		throw std::runtime_error("Failed to enforce post-quantum TLS signature algorithms: " + popLastOpenSSLError());
 }
 
 std::unique_ptr<boost::asio::ssl::context> net::createServerSSLContext(const TLSServerConfig& config)

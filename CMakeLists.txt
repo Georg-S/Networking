@@ -36,7 +36,7 @@ find_package(Threads REQUIRED)
 if(WIN32 AND NOT DEFINED OPENSSL_USE_STATIC_LIBS)
 	set(OPENSSL_USE_STATIC_LIBS TRUE)
 endif()
-find_package(OpenSSL 3.0 REQUIRED)
+find_package(OpenSSL 3.5 REQUIRED)
 
 add_library(Networking STATIC ${SOURCES} ${HEADERS})
 set_target_properties(Networking PROPERTIES LINKER_LANGUAGE CXX)
