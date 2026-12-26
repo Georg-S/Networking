@@ -43,7 +43,7 @@ static void requireExistingFile(const std::filesystem::path& path, const char* l
 		throw std::runtime_error(std::string("TLS ") + label + " not found: " + path.string());
 }
 
-static void applyHardenedTLS13Options(boost::asio::ssl::context& context)
+static void applyHardenedTLS13Options(boost::asio::ssl::context& context, bool requirePostQuantum)
 {
 	boost::system::error_code ec;
 	context.set_options(
@@ -63,13 +63,22 @@ static void applyHardenedTLS13Options(boost::asio::ssl::context& context)
 	if (SSL_CTX_set_min_proto_version(context.native_handle(), TLS1_3_VERSION) != 1)
 		throw std::runtime_error("Failed to enforce TLS 1.3 minimum version: " + popLastOpenSSLError());
 
-	// Enforce hybrid post-quantum key exchange (classical + NIST ML-KEM) so peers cannot downgrade to classical-only KEX
-	if (SSL_CTX_set1_groups_list(context.native_handle(), "X25519MLKEM768:SecP384r1MLKEM1024") != 1)
-		throw std::runtime_error("Failed to enforce post-quantum TLS key exchange groups: " + popLastOpenSSLError());
+	if (requirePostQuantum)
+	{
+		// Enforce hybrid post-quantum key exchange (classical + NIST ML-KEM) so peers cannot downgrade to classical-only KEX
+		if (SSL_CTX_set1_groups_list(context.native_handle(), "X25519MLKEM768:SecP384r1MLKEM1024") != 1)
+			throw std::runtime_error("Failed to enforce post-quantum TLS key exchange groups: " + popLastOpenSSLError());
 
-	// Enforce NIST FIPS 204 post-quantum handshake and certificate signatures
-	if (SSL_CTX_set1_sigalgs_list(context.native_handle(), "mldsa65:mldsa87") != 1)
-		throw std::runtime_error("Failed to enforce post-quantum TLS signature algorithms: " + popLastOpenSSLError());
+		// Enforce NIST FIPS 204 post-quantum handshake and certificate signatures
+		if (SSL_CTX_set1_sigalgs_list(context.native_handle(), "mldsa65:mldsa87") != 1)
+			throw std::runtime_error("Failed to enforce post-quantum TLS signature algorithms: " + popLastOpenSSLError());
+	}
+	else
+	{
+		// Browser-compatible TLS 1.3: still prefer hybrid PQ key exchange while allowing classical fallback and ECDSA/RSA certs
+		if (SSL_CTX_set1_groups_list(context.native_handle(), "X25519MLKEM768:SecP384r1MLKEM1024:X25519:P-256:P-384") != 1)
+			throw std::runtime_error("Failed to configure TLS key exchange groups: " + popLastOpenSSLError());
+	}
 }
 
 std::unique_ptr<boost::asio::ssl::context> net::createServerSSLContext(const TLSServerConfig& config)
@@ -78,7 +87,7 @@ std::unique_ptr<boost::asio::ssl::context> net::createServerSSLContext(const TLS
 	requireExistingFile(config.privateKeyFile, "server private key file");
 
 	auto context = std::make_unique<boost::asio::ssl::context>(boost::asio::ssl::context::tls_server);
-	applyHardenedTLS13Options(*context);
+	applyHardenedTLS13Options(*context, config.requirePostQuantum);
 
 	boost::system::error_code ec;
 	const std::string certPath = config.certificateChainFile.string();
@@ -102,7 +111,7 @@ std::unique_ptr<boost::asio::ssl::context> net::createClientSSLContext(const TLS
 	requireExistingFile(config.caFile, "CA certificate file");
 
 	auto context = std::make_unique<boost::asio::ssl::context>(boost::asio::ssl::context::tls_client);
-	applyHardenedTLS13Options(*context);
+	applyHardenedTLS13Options(*context, config.requirePostQuantum);
 
 	boost::system::error_code ec;
 	const std::string caPath = config.caFile.string();

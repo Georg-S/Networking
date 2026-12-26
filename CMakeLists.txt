@@ -4,6 +4,8 @@ project(Networking)
 set(HEADERS 
 	"include/ISession.hpp"
 	"include/TCPSession.hpp"
+	"include/WebSocketConfig.hpp"
+	"include/WebSocketSession.hpp"
 	"include/TCPServer.hpp"
 	"include/TCPClient.hpp"
 	"include/Message.hpp"
@@ -15,6 +17,7 @@ set(HEADERS
 set(SOURCES 
 	"src/ISession.cpp"
 	"src/TCPSession.cpp"
+	"src/WebSocketSession.cpp"
 	"src/TCPServer.cpp"
 	"src/TCPClient.cpp"
 	"src/Utility.cpp"
@@ -49,6 +52,10 @@ target_link_libraries(Networking PUBLIC Boost::headers Threads::Threads OpenSSL:
 if(WIN32)
 	target_compile_definitions(Networking PUBLIC _WIN32_WINNT=0x0601)
 	target_link_libraries(Networking PUBLIC crypt32 ws2_32)
+endif()
+if(MSVC)
+	# Boost.Beast templates in WebSocketSession.cpp exceed MSVC's default COFF section limit in Debug builds
+	set_source_files_properties("src/WebSocketSession.cpp" PROPERTIES COMPILE_OPTIONS "/bigobj")
 endif()
 
 if(NOT TARGET doctest::doctest)
