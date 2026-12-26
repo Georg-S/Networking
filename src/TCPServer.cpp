@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <iostream>
 
+#include "TCPSession.hpp"
+
 net::TCPServer::TCPServer(std::string ip, uint16_t port, uint32_t authenticationMessageMaxSize, std::optional<TLSServerConfig> tlsConfig)
 {
 	m_messageSizeLimits.setMaxBodySize(SystemMessages::AUTHENTICATION, authenticationMessageMaxSize);
@@ -188,7 +190,7 @@ void net::TCPServer::enqueueMessage(std::shared_ptr<Message> message)
 		return;
 	}
 
-	std::shared_ptr<ServerSession> session;
+	std::shared_ptr<ISession> session;
 	{
 		std::scoped_lock lock(m_sessionMutex);
 		auto iter = m_sessions.find(message->header.toID);
@@ -206,7 +208,7 @@ void net::TCPServer::enqueueMessage(std::shared_ptr<Message> message)
 		writeNextMessage(std::move(session));
 }
 
-void net::TCPServer::writeNextMessage(std::shared_ptr<ServerSession> session)
+void net::TCPServer::writeNextMessage(std::shared_ptr<ISession> session)
 {
 	auto message = session->frontOutMessage();
 	if (!message || !session->isConnected())
@@ -217,15 +219,15 @@ void net::TCPServer::writeNextMessage(std::shared_ptr<ServerSession> session)
 	}
 
 	const uint64_t runID = m_runID.load();
-	session->asyncWrite(boost::asio::buffer(message->getMessageStart(), message->messageSize()),
-		[this, session, message, runID](boost::system::error_code ec, std::size_t bytesWritten)
+	session->asyncWriteMessage(message,
+		[this, session, runID](const boost::system::error_code& ec)
 	{
 		if (!isCurrentRunID(runID))
 			return; // Stale completion from a previous server run
 
 		if (ec)
 		{
-			if (!isNormalDisconnect(ec))
+			if (!session->isNormalDisconnect(ec))
 				std::cout << "Error occured while writing message ... closing session: " << formatTLSError(ec) << std::endl;
 			session->clearOutMessages();
 			disconnectSession(session);
@@ -255,7 +257,7 @@ void net::TCPServer::acceptConnection()
 			return;
 		}
 
-		std::shared_ptr<ServerSession> tlsSession;
+		std::shared_ptr<ISession> pendingSession;
 		{
 			std::scoped_lock lock(m_sessionMutex);
 			const size_t activeConnections = m_sessions.size() + m_pendingHandshakes.size();
@@ -272,54 +274,43 @@ void net::TCPServer::acceptConnection()
 			boost::system::error_code keepaliveEc;
 			socket.set_option(boost::asio::socket_base::keep_alive(true), keepaliveEc);
 
-			if (m_sslContext)
+			std::shared_ptr<ISession> newSession = m_sslContext
+				? std::make_shared<TCPSession>(std::move(socket), *m_sslContext, SessionRole::Server, 0)
+				: std::make_shared<TCPSession>(std::move(socket), SessionRole::Server, 0);
+
+			if (newSession->needsHandshake())
 			{
-				tlsSession = std::make_shared<ServerSession>(std::move(socket), *m_sslContext, 0);
-				m_pendingHandshakes.insert(tlsSession);
+				pendingSession = std::move(newSession);
+				m_pendingHandshakes.insert(pendingSession);
 			}
 			else
 			{
-				auto newSession = std::make_shared<ServerSession>(std::move(socket), 0);
 				registerSession(std::move(newSession));
 			}
 		}
 
-		if (tlsSession)
-			performTLSHandshake(std::move(tlsSession));
+		if (pendingSession)
+			performHandshake(std::move(pendingSession));
 
 		acceptConnection();
 	});
 }
 
-void net::TCPServer::performTLSHandshake(std::shared_ptr<ServerSession> session)
+void net::TCPServer::performHandshake(std::shared_ptr<ISession> session)
 {
 	const uint64_t runID = m_runID.load();
-	auto timer = std::make_shared<boost::asio::steady_timer>(m_context, TLSHandshakeTimeout);
-	auto completed = std::make_shared<bool>(false);
-
-	timer->async_wait([this, session, completed, runID](const boost::system::error_code& ec)
-	{
-		if (ec || *completed || !isCurrentRunID(runID))
-			return;
-
-		*completed = true;
-		std::cout << "TLS handshake timed out ... closing connection" << std::endl;
-		session->disconnect();
-		removePendingHandshake(session);
-	});
-
-	session->sslStream().async_handshake(boost::asio::ssl::stream_base::server,
-		[this, session, timer, completed, runID](const boost::system::error_code& ec)
+	session->asyncHandshake(m_context, HandshakeTimeout,
+		[this, session, runID](const boost::system::error_code& ec)
 		{
-			if (*completed || !isCurrentRunID(runID))
+			if (!isCurrentRunID(runID))
 				return;
-
-			*completed = true;
-			timer->cancel();
 
 			if (ec)
 			{
-				std::cout << "TLS handshake failed ... closing connection: " << formatTLSError(ec) << std::endl;
+				if (ec == boost::asio::error::timed_out)
+					std::cout << "Handshake timed out ... closing connection" << std::endl;
+				else
+					std::cout << "Handshake failed ... closing connection: " << formatTLSError(ec) << std::endl;
 				session->disconnect();
 				removePendingHandshake(session);
 
@@ -332,26 +323,26 @@ void net::TCPServer::performTLSHandshake(std::shared_ptr<ServerSession> session)
 		});
 }
 
-void net::TCPServer::removePendingHandshake(const std::shared_ptr<ServerSession>& session)
+void net::TCPServer::removePendingHandshake(const std::shared_ptr<ISession>& session)
 {
 	std::scoped_lock lock(m_sessionMutex);
 	m_pendingHandshakes.erase(session);
 }
 
-void net::TCPServer::registerSession(std::shared_ptr<ServerSession> session)
+void net::TCPServer::registerSession(std::shared_ptr<ISession> session)
 {
 	const uint32_t sessionId = m_sessionId;
 	session->setId(sessionId);
 
 	std::cout << sessionId << " connected to server" << std::endl;
 	m_sessions[sessionId] = session;
-	readHeader(session);
+	readMessage(session);
 
 	if (m_authenticationTimeout)
 	{
 		const uint64_t runID = m_runID.load();
 		auto timer = std::make_shared<boost::asio::steady_timer>(m_context, *m_authenticationTimeout);
-		std::weak_ptr<ServerSession> weakSession = session;
+		std::weak_ptr<ISession> weakSession = session;
 		timer->async_wait([this, weakSession, timer, runID](const boost::system::error_code& ec)
 		{
 			if (ec || !isCurrentRunID(runID))
@@ -382,75 +373,62 @@ void net::TCPServer::registerSession(std::shared_ptr<ServerSession> session)
 	while (m_sessions.count(m_sessionId));
 }
 
-void net::TCPServer::readHeader(std::shared_ptr<ServerSession> session)
+void net::TCPServer::readMessage(std::shared_ptr<ISession> session)
 {
 	auto currentMessage = std::make_shared<ServerMessage>();
 	const uint64_t runID = m_runID.load();
-	session->asyncRead(boost::asio::buffer(&currentMessage->header, Message::headerSize()),
-		[this, session, currentMessage, runID](boost::system::error_code ec, size_t bytesRead)
+	const uint32_t sessionId = session->id();
+
+	auto validator = [this, sessionId](const Message::Header& header) -> bool
 	{
-		if (!isCurrentRunID(runID))
-			return; // Stale completion from a previous server run
-
-		if (ec)
-		{
-			if (!isNormalDisconnect(ec))
-				std::cout << "Error reading message header ... closing session: " << formatTLSError(ec) << std::endl;
-			disconnectSession(session);
-
-			return;
-		}
-
-		if (!isAuthenticated(session->id()) && currentMessage->header.messageType != SystemMessages::AUTHENTICATION)
+		if (!isAuthenticated(sessionId) && header.messageType != SystemMessages::AUTHENTICATION)
 		{
 			std::cout << "Unauthenticated session received a non-authentication message ... closing session" << std::endl;
-			disconnectSession(session);
 
-			return;
+			return false;
 		}
 
-		const uint32_t maxBodySize = m_messageSizeLimits.getMaxBodySize(currentMessage->header.messageType);
-		if (currentMessage->header.bodySize > maxBodySize)
+		const uint32_t maxBodySize = m_messageSizeLimits.getMaxBodySize(header.messageType);
+		if (header.bodySize > maxBodySize)
 		{
-			std::cout << "Message body size (" << currentMessage->header.bodySize
+			std::cout << "Message body size (" << header.bodySize
 				<< ") exceeds maximum allowed size (" << maxBodySize << ") ... closing session" << std::endl;
-			disconnectSession(session);
 
-			return;
+			return false;
 		}
 
-		currentMessage->resize();
-		currentMessage->fromID = session->id();
+		return true;
+	};
 
-		readBody(session, currentMessage);
-	}
-	);
-}
-
-void net::TCPServer::readBody(std::shared_ptr<ServerSession> session, std::shared_ptr<ServerMessage> unfinishedMessage)
-{
-	const uint64_t runID = m_runID.load();
-	session->asyncRead(boost::asio::buffer(unfinishedMessage->getBodyStart(), unfinishedMessage->bodySize()),
-		[this, session, unfinishedMessage, runID](boost::system::error_code ec, size_t bytesRead)
+	session->asyncReadMessage(currentMessage, std::move(validator),
+		[this, session, currentMessage, runID](const boost::system::error_code& ec, bool rejectedByValidator)
 	{
 		if (!isCurrentRunID(runID))
 			return; // Stale completion from a previous server run
 
-		if (ec)
+		if (rejectedByValidator)
 		{
-			if (!isNormalDisconnect(ec))
-				std::cout << "Error reading message body ... closing session: " << formatTLSError(ec) << std::endl;
 			disconnectSession(session);
 
 			return;
 		}
-		m_inMessages.pushBack(unfinishedMessage);
 
-		readHeader(session);
+		if (ec)
+		{
+			if (!session->isNormalDisconnect(ec))
+				std::cout << "Error reading message ... closing session: " << formatTLSError(ec) << std::endl;
+			disconnectSession(session);
+
+			return;
+		}
+
+		currentMessage->fromID = session->id();
+		m_inMessages.pushBack(currentMessage);
+		readMessage(session);
 	});
 }
 
-void net::TCPServer::disconnectSession(std::shared_ptr<ServerSession> session)
+void net::TCPServer::disconnectSession(std::shared_ptr<ISession> session)
 {
 	const uint64_t runID = m_runID.load();
 	boost::asio::post(m_context, [this, session, runID]()
@@ -471,7 +449,7 @@ void net::TCPServer::disconnectSession(std::shared_ptr<ServerSession> session)
 			}
 		}
 
-		if (session->isTLS() && session->isConnected())
+		if (session->needsGracefulDisconnect() && session->isConnected())
 			session->asyncDisconnect(m_context);
 		else
 			session->disconnect();

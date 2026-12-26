@@ -2,6 +2,8 @@
 project(Networking)
 
 set(HEADERS 
+	"include/ISession.hpp"
+	"include/TCPSession.hpp"
 	"include/TCPServer.hpp"
 	"include/TCPClient.hpp"
 	"include/Message.hpp"
@@ -11,6 +13,8 @@ set(HEADERS
 	)
 
 set(SOURCES 
+	"src/ISession.cpp"
+	"src/TCPSession.cpp"
 	"src/TCPServer.cpp"
 	"src/TCPClient.cpp"
 	"src/Utility.cpp"

@@ -3,6 +3,8 @@
 #include <future>
 #include <iostream>
 
+#include "TCPSession.hpp"
+
 using namespace net;
 
 net::TCPClient::TCPClient(std::string ipAddress, uint16_t port, std::optional<TLSClientConfig> tlsConfig)
@@ -45,12 +47,12 @@ void net::TCPClient::setMaxMessageBodySize(uint32_t maxBodySize)
 
 void net::TCPClient::stopImpl()
 {
-	std::shared_ptr<Session> activeSession;
+	std::shared_ptr<ISession> activeSession;
 	{
 		std::scoped_lock lock(m_sessionMutex);
 		activeSession = m_session;
 	}
-	if (activeSession && activeSession->isTLS() && m_thread.joinable())
+	if (activeSession && activeSession->needsGracefulDisconnect() && m_thread.joinable())
 	{
 		auto shutdownDone = std::make_shared<std::promise<void>>();
 		auto future = shutdownDone->get_future();
@@ -118,9 +120,9 @@ bool net::TCPClient::isConnected() const
 
 void net::TCPClient::connect()
 {
-	auto session = m_sslContext
-		? std::make_shared<Session>(tcp::socket(m_context), *m_sslContext)
-		: std::make_shared<Session>(tcp::socket(m_context));
+	std::shared_ptr<ISession> session = m_sslContext
+		? std::make_shared<TCPSession>(tcp::socket(m_context), *m_sslContext, SessionRole::Client)
+		: std::make_shared<TCPSession>(tcp::socket(m_context), SessionRole::Client);
 	auto resolver = std::make_shared<tcp::resolver>(m_context);
 	const uint64_t connectionID = m_connectionID;
 
@@ -142,7 +144,7 @@ void net::TCPClient::connect()
 		});
 }
 
-void net::TCPClient::connectTo(const tcp::resolver::results_type& endpoints, std::shared_ptr<Session> session)
+void net::TCPClient::connectTo(const tcp::resolver::results_type& endpoints, std::shared_ptr<ISession> session)
 {
 	if (!session)
 		return;
@@ -164,9 +166,9 @@ void net::TCPClient::connectTo(const tcp::resolver::results_type& endpoints, std
 			boost::system::error_code keepaliveEc;
 			session->lowestLayer().set_option(boost::asio::socket_base::keep_alive(true), keepaliveEc);
 
-			if (m_sslContext)
+			if (session->needsHandshake())
 			{
-				performTLSHandshake(std::move(session), connectionID);
+				performHandshake(std::move(session), connectionID);
 
 				return;
 			}
@@ -176,46 +178,32 @@ void net::TCPClient::connectTo(const tcp::resolver::results_type& endpoints, std
 		});
 }
 
-void net::TCPClient::performTLSHandshake(std::shared_ptr<Session> session, uint64_t connectionID)
+void net::TCPClient::performHandshake(std::shared_ptr<ISession> session, uint64_t connectionID)
 {
-	auto timer = std::make_shared<boost::asio::steady_timer>(m_context, TLSHandshakeTimeout);
-	auto completed = std::make_shared<bool>(false);
-
-	timer->async_wait([this, session, completed, connectionID](const boost::system::error_code& ec)
-	{
-		if (ec || *completed || !isCurrentConnectionID(connectionID))
-			return;
-
-		*completed = true;
-		std::cout << "TLS handshake timed out" << std::endl;
-		session->disconnect();
-		pushSystemMessage(UNABLE_TO_CONNECT);
-	});
-
-	session->sslStream().async_handshake(boost::asio::ssl::stream_base::client,
-		[this, session, timer, completed, connectionID](const boost::system::error_code& ec)
+	session->asyncHandshake(m_context, HandshakeTimeout,
+		[this, session, connectionID](const boost::system::error_code& ec)
 		{
-			if (*completed || !isCurrentConnectionID(connectionID))
+			if (!isCurrentConnectionID(connectionID))
 				return;
-
-			*completed = true;
-			timer->cancel();
 
 			if (ec)
 			{
-				std::cout << "TLS handshake failed: " << formatTLSError(ec) << std::endl;
+				if (ec == boost::asio::error::timed_out)
+					std::cout << "Handshake timed out" << std::endl;
+				else
+					std::cout << "Handshake failed: " << formatTLSError(ec) << std::endl;
 				session->disconnect();
 				pushSystemMessage(UNABLE_TO_CONNECT);
 
 				return;
 			}
 
-			std::cout << "Connected to server (TLS)" << std::endl;
+			std::cout << (session->isTLS() ? "Connected to server (TLS)" : "Connected to server") << std::endl;
 			onConnected(session);
 		});
 }
 
-void net::TCPClient::onConnected(std::shared_ptr<Session> session)
+void net::TCPClient::onConnected(std::shared_ptr<ISession> session)
 {
 	session->setConnected(true);
 	{
@@ -223,7 +211,7 @@ void net::TCPClient::onConnected(std::shared_ptr<Session> session)
 		m_session = session;
 	}
 	pushSystemMessage(NEW_CONNECTION);
-	readHeader(std::move(session));
+	readMessage(std::move(session));
 }
 
 void net::TCPClient::disconnect()
@@ -237,57 +225,49 @@ void net::TCPClient::disconnect()
 	}
 }
 
-void net::TCPClient::readHeader(std::shared_ptr<Session> session)
+void net::TCPClient::readMessage(std::shared_ptr<ISession> session)
 {
 	auto currentMessage = std::make_shared<Message>();
 	const uint64_t connectionID = m_connectionID;
-	session->asyncRead(boost::asio::buffer(&currentMessage->header, Message::headerSize()),
-		[this, session, currentMessage, connectionID](boost::system::error_code ec, size_t bytesRead)
+
+	auto validator = [this](const Message::Header& header) -> bool
+	{
+		const uint32_t maxBodySize = m_messageSizeLimits.getMaxBodySize(header.messageType);
+		if (header.bodySize > maxBodySize)
 		{
-			if (!isCurrentConnectionID(connectionID))
-				return; // Stale completion from a previous connection
-			if (ec)
-			{
-				if (!isNormalDisconnect(ec))
-					std::cout << "Error reading message header ... closing session: " << formatTLSError(ec) << std::endl;
-				disconnect();
+			std::cout << "Message body size (" << header.bodySize
+				<< ") exceeds maximum allowed size (" << maxBodySize << ") ... closing session" << std::endl;
 
-				return;
-			}
-			const uint32_t maxBodySize = m_messageSizeLimits.getMaxBodySize(currentMessage->header.messageType);
-			if (currentMessage->header.bodySize > maxBodySize)
-			{
-				std::cout << "Message body size (" << currentMessage->header.bodySize
-					<< ") exceeds maximum allowed size (" << maxBodySize << ") ... closing session" << std::endl;
-				disconnect();
-
-				return;
-			}
-			currentMessage->resize();
-
-			readBody(session, currentMessage);
+			return false;
 		}
-	);
-}
 
-void net::TCPClient::readBody(std::shared_ptr<Session> session, std::shared_ptr<Message> unfinishedMessage)
-{
-	const uint64_t connectionID = m_connectionID;
-	session->asyncRead(boost::asio::buffer(unfinishedMessage->getBodyStart(), unfinishedMessage->bodySize()),
-		[this, session, unfinishedMessage, connectionID](boost::system::error_code ec, size_t bytesRead)
+		return true;
+	};
+
+	session->asyncReadMessage(currentMessage, std::move(validator),
+		[this, session, currentMessage, connectionID](const boost::system::error_code& ec, bool rejectedByValidator)
 		{
 			if (!isCurrentConnectionID(connectionID))
 				return; // Stale completion from a previous connection
-			if (ec)
+
+			if (rejectedByValidator)
 			{
-				if (!isNormalDisconnect(ec))
-					std::cout << "Error reading message body ... closing session: " << formatTLSError(ec) << std::endl;
 				disconnect();
 
 				return;
 			}
-			m_inMessages.pushBack(unfinishedMessage);
-			readHeader(session);
+
+			if (ec)
+			{
+				if (!session->isNormalDisconnect(ec))
+					std::cout << "Error reading message ... closing session: " << formatTLSError(ec) << std::endl;
+				disconnect();
+
+				return;
+			}
+
+			m_inMessages.pushBack(currentMessage);
+			readMessage(session);
 		});
 }
 
@@ -295,7 +275,7 @@ void net::TCPClient::sendMessage()
 {
 	auto message = m_outMessages.front();
 
-	std::shared_ptr<Session> session;
+	std::shared_ptr<ISession> session;
 	uint64_t connectionID = 0;
 	{
 		std::scoped_lock lock(m_sessionMutex);
@@ -315,8 +295,8 @@ void net::TCPClient::sendMessage()
 	if (!message)
 		return; // Can happen when a stale posted invocation runs after stopImpl() cleared the queue
 
-	session->asyncWrite(boost::asio::buffer(message->getMessageStart(), message->messageSize()),
-		[this, session, message, connectionID](boost::system::error_code ec, std::size_t bytesWritten)
+	session->asyncWriteMessage(message,
+		[this, session, connectionID](const boost::system::error_code& ec)
 		{
 			if (!isCurrentConnectionID(connectionID))
 				return; // Stale completion from a previous connection, stopImpl() already cleared the queue
@@ -325,14 +305,13 @@ void net::TCPClient::sendMessage()
 			const auto newSize = m_outMessages.popFront();
 			if (ec)
 			{
-				if (!isNormalDisconnect(ec))
+				if (!session->isNormalDisconnect(ec))
 					std::cout << "Error occured while writing message ... closing socket: " << formatTLSError(ec) << std::endl;
 				m_outMessages.clear();
 				disconnect();
 
 				return;
 			}
-			//std::cout << "Sent " << bytesWritten << " bytes." << std::endl;
 
 			if (newSize > 0)
 				sendMessage();

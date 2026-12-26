@@ -10,10 +10,11 @@
 #include <boost/asio/ts/buffer.hpp>
 #include <boost/asio/ts/internet.hpp>
 
-#include "ThreadSafeQueue.hpp"
-#include "Utility.hpp"
+#include "ISession.hpp"
 #include "Message.hpp"
+#include "ThreadSafeQueue.hpp"
 #include "TLSConfig.hpp"
+#include "Utility.hpp"
 
 namespace net
 {
@@ -50,19 +51,18 @@ namespace net
 
 	private:
 		void connect();
-		void connectTo(const tcp::resolver::results_type& endpoints, std::shared_ptr<Session> session);
-		void performTLSHandshake(std::shared_ptr<Session> session, uint64_t connectionID);
-		void onConnected(std::shared_ptr<Session> session);
+		void connectTo(const tcp::resolver::results_type& endpoints, std::shared_ptr<ISession> session);
+		void performHandshake(std::shared_ptr<ISession> session, uint64_t connectionID);
+		void onConnected(std::shared_ptr<ISession> session);
 		void disconnect();
-		void readHeader(std::shared_ptr<Session> session);
-		void readBody(std::shared_ptr<Session> session, std::shared_ptr<Message> unfinishedMessage);
+		void readMessage(std::shared_ptr<ISession> session);
 		void sendMessage();
 		void pushSystemMessage(net::SystemMessages messageType);
 		void stopImpl();
 		// True as long as an async operation started with the given connection ID still belongs to the current connection
 		bool isCurrentConnectionID(uint64_t connectionID) const;
 
-		static constexpr auto TLSHandshakeTimeout = std::chrono::seconds(5);
+		static constexpr auto HandshakeTimeout = std::chrono::seconds(5);
 		std::string m_ip;
 		std::thread m_thread;
 		uint16_t m_port;
@@ -72,7 +72,7 @@ namespace net
 		mutable std::mutex m_sessionMutex;
 		// Synchronizes connectToServer() / stop() so that the io thread can only be joined once
 		std::mutex m_lifecycleMutex;
-		std::shared_ptr<Session> m_session;
+		std::shared_ptr<ISession> m_session;
 		uint64_t m_connectionID = 0;
 		bool m_writeInFlight = false; // True while an async_write owns the queue front, so the front is written exactly once.
 		ClientMessageQueue m_inMessages;

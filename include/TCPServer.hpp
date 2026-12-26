@@ -11,9 +11,11 @@
 #include <boost/asio/ts/buffer.hpp>
 #include <boost/asio/ts/internet.hpp>
 
+#include "ISession.hpp"
 #include "Message.hpp"
-#include "Utility.hpp"
+#include "ThreadSafeQueue.hpp"
 #include "TLSConfig.hpp"
+#include "Utility.hpp"
 
 namespace net
 {
@@ -53,18 +55,17 @@ namespace net
 
 	private:
 		void enqueueMessage(std::shared_ptr<Message> message);
-		void writeNextMessage(std::shared_ptr<ServerSession> session);
+		void writeNextMessage(std::shared_ptr<ISession> session);
 		void acceptConnection();
-		void performTLSHandshake(std::shared_ptr<ServerSession> session);
-		void removePendingHandshake(const std::shared_ptr<ServerSession>& session);
-		void registerSession(std::shared_ptr<ServerSession> session); // Caller must hold m_sessionMutex
-		void readHeader(std::shared_ptr<ServerSession> session);
-		void readBody(std::shared_ptr<ServerSession> session, std::shared_ptr<ServerMessage> unfinishedMessage);
-		void disconnectSession(std::shared_ptr<ServerSession> session);
+		void performHandshake(std::shared_ptr<ISession> session);
+		void removePendingHandshake(const std::shared_ptr<ISession>& session);
+		void registerSession(std::shared_ptr<ISession> session); // Caller must hold m_sessionMutex
+		void readMessage(std::shared_ptr<ISession> session);
+		void disconnectSession(std::shared_ptr<ISession> session);
 		bool isCurrentRunID(uint64_t runID) const;
 
 		static constexpr uint32_t SessionStartId = 2;
-		static constexpr auto TLSHandshakeTimeout = std::chrono::seconds(5);
+		static constexpr auto HandshakeTimeout = std::chrono::seconds(5);
 		static constexpr auto DefaultAuthenticationTimeout = std::chrono::seconds(10);
 		tcp::endpoint m_endpoint;
 		mutable std::mutex m_sessionMutex;
@@ -72,8 +73,8 @@ namespace net
 		std::mutex m_lifecycleMutex;
 		std::unique_ptr<boost::asio::ssl::context> m_sslContext; // Declared before m_context so it outlives all SSL sessions
 		boost::asio::io_context m_context;
-		std::map<uint32_t, std::shared_ptr<ServerSession>> m_sessions;
-		std::set<std::shared_ptr<ServerSession>> m_pendingHandshakes;
+		std::map<uint32_t, std::shared_ptr<ISession>> m_sessions;
+		std::set<std::shared_ptr<ISession>> m_pendingHandshakes;
 		std::unique_ptr<tcp::acceptor> m_acceptor;
 		std::thread m_thread;
 		std::atomic<uint64_t> m_runID{ 0 };
