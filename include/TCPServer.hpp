@@ -4,9 +4,11 @@
 #include <memory>
 #include <map>
 #include <set>
+#include <string>
 #include <mutex>
 #include <thread>
 #include <chrono>
+#include <vector>
 #include <boost/asio.hpp>
 #include <boost/asio/ts/buffer.hpp>
 #include <boost/asio/ts/internet.hpp>
@@ -21,13 +23,21 @@ namespace net
 {
 	using boost::asio::ip::tcp;
 
+	enum class TransportProtocol
+	{
+		TCP
+	};
+
 	class TCPServer
 	{
 	public:
+		explicit TCPServer(uint32_t authenticationMessageMaxSize);
 		TCPServer(std::string ip, uint16_t port, uint32_t authenticationMessageMaxSize, std::optional<TLSServerConfig> tlsConfig = std::nullopt);
 		TCPServer(const TCPServer&) = delete;
 		TCPServer& operator=(const TCPServer&) = delete;
 		virtual ~TCPServer();
+		/// Adds a TCP (plain or TLS) listener. Must be called while the server is stopped.
+		void addTCPListener(std::string ip, uint16_t port, std::optional<TLSServerConfig> tlsConfig = std::nullopt);
 		void start();
 		void stop();
 		bool isTLSEnabled() const;
@@ -54,9 +64,19 @@ namespace net
 		void setAuthenticated(uint32_t id, bool value);
 
 	private:
+		struct Listener
+		{
+			tcp::endpoint endpoint;
+			TransportProtocol protocol = TransportProtocol::TCP;
+			boost::asio::ssl::context* sslContext = nullptr; // Non-owning; owned by m_sslContexts
+			std::unique_ptr<tcp::acceptor> acceptor;
+		};
+
+		void closeAndResetAcceptors();
+		std::shared_ptr<ISession> createSessionForListener(const Listener& listener, tcp::socket socket);
 		void enqueueMessage(std::shared_ptr<Message> message);
 		void writeNextMessage(std::shared_ptr<ISession> session);
-		void acceptConnection();
+		void acceptConnection(Listener& listener);
 		void performHandshake(std::shared_ptr<ISession> session);
 		void removePendingHandshake(const std::shared_ptr<ISession>& session);
 		void registerSession(std::shared_ptr<ISession> session); // Caller must hold m_sessionMutex
@@ -67,15 +87,14 @@ namespace net
 		static constexpr uint32_t SessionStartId = 2;
 		static constexpr auto HandshakeTimeout = std::chrono::seconds(5);
 		static constexpr auto DefaultAuthenticationTimeout = std::chrono::seconds(10);
-		tcp::endpoint m_endpoint;
 		mutable std::mutex m_sessionMutex;
-		// Synchronizes start() / stop() so that the io thread can only be joined once
+		// Synchronizes start() / stop() / add*Listener() so that the io thread can only be joined once
 		std::mutex m_lifecycleMutex;
-		std::unique_ptr<boost::asio::ssl::context> m_sslContext; // Declared before m_context so it outlives all SSL sessions
+		std::vector<std::unique_ptr<boost::asio::ssl::context>> m_sslContexts; // Declared before m_context so contexts outlive all SSL sessions
 		boost::asio::io_context m_context;
+		std::vector<std::unique_ptr<Listener>> m_listeners;
 		std::map<uint32_t, std::shared_ptr<ISession>> m_sessions;
 		std::set<std::shared_ptr<ISession>> m_pendingHandshakes;
-		std::unique_ptr<tcp::acceptor> m_acceptor;
 		std::thread m_thread;
 		std::atomic<uint64_t> m_runID{ 0 };
 		uint32_t m_sessionId = SessionStartId;

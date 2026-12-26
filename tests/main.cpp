@@ -640,6 +640,50 @@ TEST_CASE("TLS rejects classical ECDSA server certificate")
 	server.stop();
 }
 
+TEST_CASE("Single TCPServer accepts clients across multiple listeners")
+{
+	constexpr uint16_t kPlainPort = 45137;
+	constexpr uint16_t kTLSPort = 45138;
+	const auto& certs = getCertBundle();
+
+	net::TCPServer server(1024);
+	server.addTCPListener("127.0.0.1", kPlainPort);
+	server.addTCPListener("127.0.0.1", kTLSPort, net::TLSServerConfig{ certs.serverCert(), certs.serverKey() });
+	CHECK(server.isTLSEnabled());
+	server.start();
+
+	net::TCPClient plainClient("127.0.0.1", kPlainPort);
+	net::TCPClient tlsClient("127.0.0.1", kTLSPort, net::TLSClientConfig{ certs.caCert() });
+
+	const uint32_t idPlain = connectAndAuthenticate(server, plainClient, "plain-user");
+	const uint32_t idTLS = connectAndAuthenticate(server, tlsClient, "tls-user");
+	CHECK(idPlain != idTLS);
+	CHECK(server.getCountOfConnectedClients() == 2);
+
+	// Broadcast from the single server reaches both listeners' clients
+	net::DataBuffer bcastBuf;
+	bcastBuf.addDataToBuffer(std::string("multi-listener-broadcast"));
+	server.broadcastMessage(std::make_shared<net::Message>(net::BROADCAST, BROADCAST_MSG, bcastBuf));
+
+	auto msgPlain = waitForClientMessage(plainClient);
+	REQUIRE(msgPlain != nullptr);
+	CHECK(msgPlain->header.messageType == BROADCAST_MSG);
+	std::string textPlain;
+	msgPlain->getBodyAsDataBuffer().getDataFromBuffer(&textPlain);
+	CHECK(textPlain == "multi-listener-broadcast");
+
+	auto msgTLS = waitForClientMessage(tlsClient);
+	REQUIRE(msgTLS != nullptr);
+	CHECK(msgTLS->header.messageType == BROADCAST_MSG);
+	std::string textTLS;
+	msgTLS->getBodyAsDataBuffer().getDataFromBuffer(&textTLS);
+	CHECK(textTLS == "multi-listener-broadcast");
+
+	plainClient.stop();
+	tlsClient.stop();
+	server.stop();
+}
+
 int main(int argc, char* argv[])
 {
 	// Optional mode for manual/scripted TLS server testing (e.g. with openssl s_client):

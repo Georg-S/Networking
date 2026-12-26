@@ -5,12 +5,27 @@
 
 #include "TCPSession.hpp"
 
-net::TCPServer::TCPServer(std::string ip, uint16_t port, uint32_t authenticationMessageMaxSize, std::optional<TLSServerConfig> tlsConfig)
+net::TCPServer::TCPServer(uint32_t authenticationMessageMaxSize)
 {
 	m_messageSizeLimits.setMaxBodySize(SystemMessages::AUTHENTICATION, authenticationMessageMaxSize);
+}
 
-	if (tlsConfig)
-		m_sslContext = createServerSSLContext(*tlsConfig);
+net::TCPServer::TCPServer(std::string ip, uint16_t port, uint32_t authenticationMessageMaxSize, std::optional<TLSServerConfig> tlsConfig)
+	: TCPServer(authenticationMessageMaxSize)
+{
+	addTCPListener(std::move(ip), port, std::move(tlsConfig));
+}
+
+net::TCPServer::~TCPServer()
+{
+	stop();
+}
+
+void net::TCPServer::addTCPListener(std::string ip, uint16_t port, std::optional<TLSServerConfig> tlsConfig)
+{
+	std::scoped_lock lock(m_lifecycleMutex);
+	if (m_thread.joinable())
+		throw std::logic_error("Cannot add listener while TCPServer is running");
 
 	boost::system::error_code ec;
 	const auto address = boost::asio::ip::make_address(ip, ec);
@@ -18,12 +33,30 @@ net::TCPServer::TCPServer(std::string ip, uint16_t port, uint32_t authentication
 	if (ec)
 		throw std::invalid_argument("Invalid ip address (" + ip + ") error: " + ec.message());
 
-	m_endpoint = tcp::endpoint(address, port);
+	auto listener = std::make_unique<Listener>();
+	listener->endpoint = tcp::endpoint(address, port);
+	listener->protocol = TransportProtocol::TCP;
+
+	if (tlsConfig)
+	{
+		m_sslContexts.push_back(createServerSSLContext(*tlsConfig));
+		listener->sslContext = m_sslContexts.back().get();
+	}
+
+	m_listeners.push_back(std::move(listener));
 }
 
-net::TCPServer::~TCPServer()
+void net::TCPServer::closeAndResetAcceptors()
 {
-	stop();
+	for (auto& listener : m_listeners)
+	{
+		if (listener->acceptor)
+		{
+			boost::system::error_code ec;
+			listener->acceptor->close(ec);
+			listener->acceptor.reset();
+		}
+	}
 }
 
 void net::TCPServer::start()
@@ -32,11 +65,26 @@ void net::TCPServer::start()
 	if (m_thread.joinable())
 		return; // Already running
 
+	if (m_listeners.empty())
+		throw std::logic_error("TCPServer has no listeners configured");
+
 	m_context.restart();
-	// Throws boost::system::system_error if the endpoint can't be opened / bound (e.g. port already in use)
-	m_acceptor = std::make_unique<tcp::acceptor>(m_context, m_endpoint);
-	acceptConnection();
-	m_thread = std::thread([this]() {m_context.run(); });
+	try
+	{
+		// Throws boost::system::system_error if any endpoint can't be opened / bound (e.g. port already in use)
+		for (auto& listener : m_listeners)
+			listener->acceptor = std::make_unique<tcp::acceptor>(m_context, listener->endpoint);
+	}
+	catch (...)
+	{
+		closeAndResetAcceptors();
+		throw;
+	}
+
+	for (auto& listener : m_listeners)
+		acceptConnection(*listener);
+
+	m_thread = std::thread([this]() { m_context.run(); });
 }
 
 void net::TCPServer::stop()
@@ -47,16 +95,10 @@ void net::TCPServer::stop()
 		m_thread.join();
 
 	++m_runID;
-
-	if (m_acceptor)
-	{
-		boost::system::error_code ec;
-		m_acceptor->close(ec);
-		m_acceptor.reset();
-	}
+	closeAndResetAcceptors();
 
 	{
-		std::scoped_lock lock(m_sessionMutex);
+		std::scoped_lock sessionLock(m_sessionMutex);
 		for (auto& [id, session] : m_sessions)
 			session->disconnect();
 		m_sessions.clear();
@@ -75,7 +117,7 @@ bool net::TCPServer::isCurrentRunID(uint64_t runID) const
 
 bool net::TCPServer::isTLSEnabled() const
 {
-	return m_sslContext != nullptr;
+	return !m_sslContexts.empty();
 }
 
 void net::TCPServer::setMaxAllowedConnections(std::optional<uint32_t> maxAllowedConnections)
@@ -240,11 +282,19 @@ void net::TCPServer::writeNextMessage(std::shared_ptr<ISession> session)
 	});
 }
 
-void net::TCPServer::acceptConnection()
+std::shared_ptr<net::ISession> net::TCPServer::createSessionForListener(const Listener& listener, tcp::socket socket)
+{
+	if (listener.sslContext)
+		return std::make_shared<TCPSession>(std::move(socket), *listener.sslContext, SessionRole::Server, 0);
+
+	return std::make_shared<TCPSession>(std::move(socket), SessionRole::Server, 0);
+}
+
+void net::TCPServer::acceptConnection(Listener& listener)
 {
 	const uint64_t runID = m_runID.load();
-	m_acceptor->async_accept(
-		[this, runID](boost::system::error_code ec, tcp::socket socket)
+	listener.acceptor->async_accept(
+		[this, &listener, runID](boost::system::error_code ec, tcp::socket socket)
 	{
 		if (!isCurrentRunID(runID))
 			return; // Stale completion from a previous server run
@@ -252,7 +302,7 @@ void net::TCPServer::acceptConnection()
 		if (ec)
 		{
 			std::cout << "Connection failed with error code: " << std::endl << ec.message() << std::endl;
-			acceptConnection();
+			acceptConnection(listener);
 
 			return;
 		}
@@ -266,7 +316,7 @@ void net::TCPServer::acceptConnection()
 				std::cout << "Connection denied, because maximum size of allowed clients is reached" << std::endl;
 				boost::system::error_code closeEc;
 				socket.close(closeEc);
-				acceptConnection(); // Still allow further connections, because a client might disconnect and someone else can take its place
+				acceptConnection(listener); // Still allow further connections, because a client might disconnect and someone else can take its place
 
 				return;
 			}
@@ -274,9 +324,7 @@ void net::TCPServer::acceptConnection()
 			boost::system::error_code keepaliveEc;
 			socket.set_option(boost::asio::socket_base::keep_alive(true), keepaliveEc);
 
-			std::shared_ptr<ISession> newSession = m_sslContext
-				? std::make_shared<TCPSession>(std::move(socket), *m_sslContext, SessionRole::Server, 0)
-				: std::make_shared<TCPSession>(std::move(socket), SessionRole::Server, 0);
+			std::shared_ptr<ISession> newSession = createSessionForListener(listener, std::move(socket));
 
 			if (newSession->needsHandshake())
 			{
@@ -292,7 +340,7 @@ void net::TCPServer::acceptConnection()
 		if (pendingSession)
 			performHandshake(std::move(pendingSession));
 
-		acceptConnection();
+		acceptConnection(listener);
 	});
 }
 
