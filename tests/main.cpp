@@ -105,13 +105,19 @@ namespace
 	void runEchoBroadcastAndReconnect(
 		uint16_t port,
 		std::optional<net::TLSServerConfig> serverTLS,
-		std::optional<net::TLSClientConfig> clientTLS)
+		std::optional<net::TLSClientConfig> clientTLS,
+		std::optional<net::WebSocketServerConfig> serverWS = std::nullopt,
+		std::optional<net::WebSocketClientConfig> clientWS = std::nullopt)
 	{
-		net::TCPServer server("127.0.0.1", port, 1024, std::move(serverTLS));
+		net::TCPServer server(1024);
+		if (serverWS)
+			server.addWebSocketListener("127.0.0.1", port, std::move(serverTLS), std::move(*serverWS));
+		else
+			server.addTCPListener("127.0.0.1", port, std::move(serverTLS));
 		server.start();
 
-		net::TCPClient clientA("127.0.0.1", port, clientTLS);
-		net::TCPClient clientB("127.0.0.1", port, clientTLS);
+		net::TCPClient clientA("127.0.0.1", port, clientTLS, clientWS);
+		net::TCPClient clientB("127.0.0.1", port, clientTLS, clientWS);
 
 		const uint32_t idA = connectAndAuthenticate(server, clientA, "token-A");
 		const uint32_t idB = connectAndAuthenticate(server, clientB, "token-B");
@@ -264,12 +270,18 @@ namespace
 	void runServerStopAndRestart(
 		uint16_t port,
 		std::optional<net::TLSServerConfig> serverTLS,
-		std::optional<net::TLSClientConfig> clientTLS)
+		std::optional<net::TLSClientConfig> clientTLS,
+		std::optional<net::WebSocketServerConfig> serverWS = std::nullopt,
+		std::optional<net::WebSocketClientConfig> clientWS = std::nullopt)
 	{
-		net::TCPServer server("127.0.0.1", port, 1024, std::move(serverTLS));
+		net::TCPServer server(1024);
+		if (serverWS)
+			server.addWebSocketListener("127.0.0.1", port, std::move(serverTLS), std::move(*serverWS));
+		else
+			server.addTCPListener("127.0.0.1", port, std::move(serverTLS));
 		server.start();
 
-		net::TCPClient client("127.0.0.1", port, clientTLS);
+		net::TCPClient client("127.0.0.1", port, clientTLS, clientWS);
 
 		// 1) Connect and echo on first run
 		{
@@ -681,6 +693,296 @@ TEST_CASE("Single TCPServer accepts clients across multiple listeners")
 
 	plainClient.stop();
 	tlsClient.stop();
+	server.stop();
+}
+
+TEST_CASE("WebSocket (ws://) echo, broadcast, burst, and reconnect")
+{
+	runEchoBroadcastAndReconnect(
+		45139,
+		std::nullopt,
+		std::nullopt,
+		net::WebSocketServerConfig{ "/ws" },
+		net::WebSocketClientConfig{ "/ws" });
+}
+
+TEST_CASE("WebSocket (wss:// PQ TLS) echo, broadcast, burst, and reconnect")
+{
+	const auto& certs = getCertBundle();
+	runEchoBroadcastAndReconnect(
+		45140,
+		net::TLSServerConfig{ certs.serverCert(), certs.serverKey() },
+		net::TLSClientConfig{ certs.caCert() },
+		net::WebSocketServerConfig{ "/ws" },
+		net::WebSocketClientConfig{ "/ws" });
+}
+
+TEST_CASE("Single TCPServer accepts TCP/TLS and WebSocket clients together")
+{
+	constexpr uint16_t kTCPTLSPort = 45141;
+	constexpr uint16_t kWSSPort = 45142;
+	constexpr uint16_t kWSPort = 45143;
+	const auto& certs = getCertBundle();
+	const net::TLSServerConfig srvTLS{ certs.serverCert(), certs.serverKey() };
+	const net::TLSClientConfig cliTLS{ certs.caCert() };
+
+	net::TCPServer server(1024);
+	server.addTCPListener("127.0.0.1", kTCPTLSPort, srvTLS);
+	server.addWebSocketListener("127.0.0.1", kWSSPort, srvTLS, net::WebSocketServerConfig{ "/ws" });
+	server.addWebSocketListener("127.0.0.1", kWSPort, std::nullopt, net::WebSocketServerConfig{ "/ws" });
+	server.start();
+
+	net::TCPClient tcpClient("127.0.0.1", kTCPTLSPort, cliTLS);
+	net::TCPClient wssClient("127.0.0.1", kWSSPort, cliTLS, net::WebSocketClientConfig{ "/ws" });
+	net::TCPClient wsClient("127.0.0.1", kWSPort, std::nullopt, net::WebSocketClientConfig{ "/ws" });
+	CHECK_FALSE(tcpClient.isWebSocketEnabled());
+	CHECK(wssClient.isWebSocketEnabled());
+	CHECK(wsClient.isWebSocketEnabled());
+
+	const uint32_t idTCP = connectAndAuthenticate(server, tcpClient, "desktop-user");
+	const uint32_t idWSS = connectAndAuthenticate(server, wssClient, "wss-user");
+	const uint32_t idWS = connectAndAuthenticate(server, wsClient, "ws-user");
+	CHECK(idTCP != idWSS);
+	CHECK(idTCP != idWS);
+	CHECK(idWSS != idWS);
+	CHECK(server.getCountOfConnectedClients() == 3);
+
+	// Broadcast excluding tcpClient reaches both wssClient and wsClient
+	net::DataBuffer bcastBuf;
+	bcastBuf.addDataToBuffer(std::string("cross-transport-msg"));
+	server.broadcastMessage(std::make_shared<net::Message>(net::BROADCAST, BROADCAST_MSG, bcastBuf), { idTCP });
+
+	for (auto* client : { &wssClient, &wsClient })
+	{
+		auto msg = waitForClientMessage(*client);
+		REQUIRE(msg != nullptr);
+		CHECK(msg->header.messageType == BROADCAST_MSG);
+		std::string text;
+		msg->getBodyAsDataBuffer().getDataFromBuffer(&text);
+		CHECK(text == "cross-transport-msg");
+	}
+
+	// Direct PING to tcpClient confirms it did not receive the ignored broadcast
+	server.sendMessage(std::make_shared<net::Message>(idTCP, PING));
+	auto pingMsg = waitForClientMessage(tcpClient);
+	REQUIRE(pingMsg != nullptr);
+	CHECK(pingMsg->header.messageType == PING);
+
+	tcpClient.stop();
+	wssClient.stop();
+	wsClient.stop();
+	server.stop();
+}
+
+TEST_CASE("WebSocket validates target path and allows query string")
+{
+	constexpr uint16_t kPort = 45144;
+
+	net::TCPServer server(1024);
+	server.addWebSocketListener("127.0.0.1", kPort, std::nullopt, net::WebSocketServerConfig{ "/ws" });
+	server.start();
+
+	// 1) Wrong target path should be rejected (HTTP 404 -> UNABLE_TO_CONNECT)
+	{
+		net::TCPClient badClient("127.0.0.1", kPort, std::nullopt, net::WebSocketClientConfig{ "/wrong" });
+		badClient.connectToServer();
+
+		auto msg = waitForClientMessage(badClient);
+		REQUIRE(msg != nullptr);
+		CHECK(msg->header.messageType == net::UNABLE_TO_CONNECT);
+		CHECK_FALSE(badClient.isConnected());
+		CHECK(server.getCountOfConnectedClients() == 0);
+		badClient.stop();
+	}
+
+	// 2) Matching path with query parameters should succeed
+	{
+		net::TCPClient okClient("127.0.0.1", kPort, std::nullopt, net::WebSocketClientConfig{ "/ws?room=42" });
+		const uint32_t id = connectAndAuthenticate(server, okClient, "query-user");
+		CHECK(server.getCountOfConnectedClients() == 1);
+		(void)id;
+		okClient.stop();
+	}
+
+	server.stop();
+}
+
+TEST_CASE("WebSocket (wss://) rejects wrong CA and plain ws:// client")
+{
+	const auto& certs = getCertBundle();
+	const net::TLSServerConfig srvTLS{ certs.serverCert(), certs.serverKey() };
+
+	// 1) Client trusting a different CA fails handshake
+	{
+		constexpr uint16_t kPort = 45145;
+		net::TCPServer server(1024);
+		server.addWebSocketListener("127.0.0.1", kPort, srvTLS, net::WebSocketServerConfig{ "/ws" });
+		server.start();
+
+		net::TCPClient client("127.0.0.1", kPort, net::TLSClientConfig{ certs.otherCACert() }, net::WebSocketClientConfig{ "/ws" });
+		client.connectToServer();
+
+		auto msg = waitForClientMessage(client);
+		REQUIRE(msg != nullptr);
+		CHECK(msg->header.messageType == net::UNABLE_TO_CONNECT);
+		CHECK_FALSE(client.isConnected());
+		CHECK(server.getCountOfConnectedClients() == 0);
+
+		client.stop();
+		server.stop();
+	}
+
+	// 2) Plain ws:// client connecting to wss:// server fails handshake
+	{
+		constexpr uint16_t kPort = 45146;
+		net::TCPServer server(1024);
+		server.addWebSocketListener("127.0.0.1", kPort, srvTLS, net::WebSocketServerConfig{ "/ws" });
+		server.start();
+
+		net::TCPClient plainWS("127.0.0.1", kPort, std::nullopt, net::WebSocketClientConfig{ "/ws" });
+		plainWS.connectToServer();
+
+		auto msg = waitForClientMessage(plainWS);
+		REQUIRE(msg != nullptr);
+		CHECK(msg->header.messageType == net::UNABLE_TO_CONNECT);
+		CHECK_FALSE(plainWS.isConnected());
+		CHECK(server.getCountOfConnectedClients() == 0);
+
+		plainWS.stop();
+		server.stop();
+	}
+}
+
+TEST_CASE("WebSocket enforces authentication timeout and max message body size")
+{
+	// 1) Auth timeout kicks idle unauthenticated WebSocket client
+	{
+		constexpr uint16_t kPort = 45147;
+		net::TCPServer server(1024);
+		server.addWebSocketListener("127.0.0.1", kPort, std::nullopt, net::WebSocketServerConfig{ "/ws" });
+		server.setAuthenticationTimeout(std::chrono::milliseconds(150));
+		server.start();
+
+		net::TCPClient client("127.0.0.1", kPort, std::nullopt, net::WebSocketClientConfig{ "/ws" });
+		client.connectToServer();
+
+		auto cliConn = waitForClientMessage(client);
+		REQUIRE(cliConn != nullptr);
+		CHECK(cliConn->header.messageType == net::NEW_CONNECTION);
+		auto srvConn = waitForServerMessage(server);
+		REQUIRE(srvConn != nullptr);
+		CHECK(srvConn->header.messageType == net::NEW_CONNECTION);
+
+		auto srvClosed = waitForServerMessage(server, std::chrono::seconds(2));
+		REQUIRE(srvClosed != nullptr);
+		CHECK(srvClosed->header.messageType == net::CONNECTION_CLOSED);
+		CHECK(srvClosed->fromID == srvConn->fromID);
+
+		auto cliClosed = waitForClientMessage(client, std::chrono::seconds(2));
+		REQUIRE(cliClosed != nullptr);
+		CHECK(cliClosed->header.messageType == net::CONNECTION_CLOSED);
+		CHECK(server.getCountOfConnectedClients() == 0);
+
+		client.stop();
+		server.stop();
+	}
+
+	// 2) Per-message-type size limits + Beast read_message_max frame cap
+	{
+		constexpr uint16_t kPort = 45148;
+		net::TCPServer server(1024);
+		server.setMaxMessageBodySize(64);
+		server.setMaxMessageBodySize(ECHO, 256);
+		server.addWebSocketListener("127.0.0.1", kPort, std::nullopt, net::WebSocketServerConfig{ "/ws" });
+		server.start();
+
+		net::TCPClient client("127.0.0.1", kPort, std::nullopt, net::WebSocketClientConfig{ "/ws" });
+		const uint32_t id = connectAndAuthenticate(server, client, "ws-size-ok");
+
+		// 128-byte ECHO allowed by per-type override (256)
+		std::vector<std::byte> medium(128, std::byte{ 0x55 });
+		client.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, medium));
+		auto allowed = waitForServerMessage(server);
+		REQUIRE(allowed != nullptr);
+		CHECK(allowed->header.messageType == ECHO);
+		CHECK(allowed->bodySize() == 128);
+
+		// 128-byte BROADCAST_MSG rejected by default limit (64)
+		client.sendMessage(std::make_shared<net::Message>(net::SERVER, BROADCAST_MSG, medium));
+		auto srvClosed = waitForServerMessage(server);
+		REQUIRE(srvClosed != nullptr);
+		CHECK(srvClosed->header.messageType == net::CONNECTION_CLOSED);
+		CHECK(srvClosed->fromID == id);
+
+		auto cliClosed = waitForClientMessage(client);
+		REQUIRE(cliClosed != nullptr);
+		CHECK(cliClosed->header.messageType == net::CONNECTION_CLOSED);
+		client.stop();
+
+		// 2048-byte ECHO exceeds Beast's read_message_max cap (max configured = 1024 + header)
+		net::TCPClient client2("127.0.0.1", kPort, std::nullopt, net::WebSocketClientConfig{ "/ws" });
+		const uint32_t id2 = connectAndAuthenticate(server, client2, "ws-frame-cap");
+
+		std::vector<std::byte> huge(2048, std::byte{ 0xAA });
+		client2.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, huge));
+		auto srvClosed2 = waitForServerMessage(server);
+		REQUIRE(srvClosed2 != nullptr);
+		CHECK(srvClosed2->header.messageType == net::CONNECTION_CLOSED);
+		CHECK(srvClosed2->fromID == id2);
+
+		auto cliClosed2 = waitForClientMessage(client2);
+		REQUIRE(cliClosed2 != nullptr);
+		CHECK(cliClosed2->header.messageType == net::CONNECTION_CLOSED);
+
+		client2.stop();
+		server.stop();
+	}
+}
+
+TEST_CASE("WebSocket (wss://) server stop and restart")
+{
+	const auto& certs = getCertBundle();
+	runServerStopAndRestart(
+		45149,
+		net::TLSServerConfig{ certs.serverCert(), certs.serverKey() },
+		net::TLSClientConfig{ certs.caCert() },
+		net::WebSocketServerConfig{ "/ws" },
+		net::WebSocketClientConfig{ "/ws" });
+}
+
+TEST_CASE("TLS opt-out requirePostQuantum=false allows classical ECDSA certificate over wss://")
+{
+	constexpr uint16_t kPort = 45150;
+	const auto& certs = getCertBundle();
+
+	net::TLSServerConfig srvCfg{ certs.classicalCert(), certs.classicalKey(), /*requirePostQuantum=*/false };
+	net::TLSClientConfig cliCfg{ certs.caCert(), /*requirePostQuantum=*/false };
+
+	net::TCPServer server(1024);
+	server.addWebSocketListener("127.0.0.1", kPort, srvCfg, net::WebSocketServerConfig{ "/ws" });
+	server.start();
+
+	net::TCPClient client("127.0.0.1", kPort, cliCfg, net::WebSocketClientConfig{ "/ws" });
+	const uint32_t id = connectAndAuthenticate(server, client, "classical-wss");
+
+	net::DataBuffer payload;
+	payload.addDataToBuffer(std::string("browser-compat-tls13"));
+	client.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
+
+	auto srvMsg = waitForServerMessage(server);
+	REQUIRE(srvMsg != nullptr);
+	CHECK(srvMsg->header.messageType == ECHO);
+	CHECK(srvMsg->fromID == id);
+	server.sendMessage(std::make_shared<net::Message>(id, ECHO, srvMsg->getBodyAsDataBuffer()));
+
+	auto reply = waitForClientMessage(client);
+	REQUIRE(reply != nullptr);
+	CHECK(reply->header.messageType == ECHO);
+	std::string text;
+	reply->getBodyAsDataBuffer().getDataFromBuffer(&text);
+	CHECK(text == "browser-compat-tls13");
+
+	client.stop();
 	server.stop();
 }
 
