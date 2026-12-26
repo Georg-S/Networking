@@ -1,7 +1,7 @@
 ﻿set(CMAKE_CXX_STANDARD 17)
 project(Networking)
 
-set(HEADERS 
+set(HEADERS
 	"include/ISession.hpp"
 	"include/TCPSession.hpp"
 	"include/WebSocketConfig.hpp"
@@ -14,7 +14,7 @@ set(HEADERS
 	"include/TLSConfig.hpp"
 	)
 
-set(SOURCES 
+set(SOURCES
 	"src/ISession.cpp"
 	"src/TCPSession.cpp"
 	"src/WebSocketSession.cpp"
@@ -24,7 +24,7 @@ set(SOURCES
 	"src/TLSConfig.cpp"
 	)
 
-# Boost.Asio is header-only: prefer Boost's CMake config if installed (avoids deprecated FindBoost / CMP0167),
+# Boost (Asio + Beast) is header-only: prefer Boost's CMake config if installed (avoids deprecated FindBoost / CMP0167),
 # otherwise fall back to locating the Boost headers directly via BOOST_ROOT or system paths.
 find_package(Boost CONFIG QUIET)
 if(NOT TARGET Boost::headers)

@@ -10,17 +10,19 @@ class ThreadSafeQueue
 public:
 	ThreadSafeQueue() = default;
 
-	size_t size() const 
+	size_t size() const
 	{
 		std::scoped_lock lock(m_mut);
+
 		return m_elements.size();
-	};
+	}
 
 	/// Returns the size after adding the element
-	size_t pushBack(std::shared_ptr<T> element) 
+	size_t pushBack(std::shared_ptr<T> element)
 	{
 		std::scoped_lock lock(m_mut);
 		m_elements.emplace_back(std::move(element));
+
 		return m_elements.size();
 	}
 
@@ -30,6 +32,7 @@ public:
 
 		if (m_elements.empty())
 			return nullptr;
+
 		return m_elements.front();
 	}
 
@@ -56,13 +59,14 @@ public:
 		return m_elements.size();
 	}
 
-	bool empty() const 
+	bool empty() const
 	{
 		std::scoped_lock lock(m_mut);
+
 		return m_elements.empty();
 	}
 
-	void clear() 
+	void clear()
 	{
 		std::scoped_lock lock(m_mut);
 		m_elements.clear();

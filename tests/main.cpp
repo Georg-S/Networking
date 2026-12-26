@@ -23,324 +23,346 @@ namespace
 		BROADCAST_MSG,
 		PING
 	};
+}
 
-	constexpr uint16_t kDefaultPort = 45123;
-	constexpr auto kTimeout = std::chrono::seconds(5);
-	constexpr auto kPollInterval = std::chrono::milliseconds(5);
+static constexpr uint16_t kDefaultPort = 45123;
+static constexpr auto kTimeout = std::chrono::seconds(5);
+static constexpr auto kPollInterval = std::chrono::milliseconds(5);
 
-	const test::TempCertBundle& getCertBundle()
+static const test::TempCertBundle& getCertBundle()
+{
+	static const test::TempCertBundle certs;
+
+	return certs;
+}
+
+static std::shared_ptr<net::ServerMessage> waitForServerMessage(
+	net::TCPServer& server,
+	std::chrono::milliseconds timeout = kTimeout)
+{
+	const auto deadline = std::chrono::steady_clock::now() + timeout;
+	while (std::chrono::steady_clock::now() < deadline)
 	{
-		static const test::TempCertBundle certs;
-
-		return certs;
+		if (auto msg = server.getAndRemoveFirstMessage())
+			return msg;
+		std::this_thread::sleep_for(kPollInterval);
 	}
 
-	std::shared_ptr<net::ServerMessage> waitForServerMessage(
-		net::TCPServer& server,
-		std::chrono::milliseconds timeout = kTimeout)
-	{
-		const auto deadline = std::chrono::steady_clock::now() + timeout;
-		while (std::chrono::steady_clock::now() < deadline)
-		{
-			if (auto msg = server.getAndRemoveFirstMessage())
-				return msg;
-			std::this_thread::sleep_for(kPollInterval);
-		}
+	return nullptr;
+}
 
-		return nullptr;
+static std::shared_ptr<net::Message> waitForClientMessage(
+	net::TCPClient& client,
+	std::chrono::milliseconds timeout = kTimeout)
+{
+	const auto deadline = std::chrono::steady_clock::now() + timeout;
+	while (std::chrono::steady_clock::now() < deadline)
+	{
+		if (auto msg = client.getAndRemoveFirstMessage())
+			return msg;
+		std::this_thread::sleep_for(kPollInterval);
 	}
 
-	std::shared_ptr<net::Message> waitForClientMessage(
-		net::TCPClient& client,
-		std::chrono::milliseconds timeout = kTimeout)
-	{
-		const auto deadline = std::chrono::steady_clock::now() + timeout;
-		while (std::chrono::steady_clock::now() < deadline)
-		{
-			if (auto msg = client.getAndRemoveFirstMessage())
-				return msg;
-			std::this_thread::sleep_for(kPollInterval);
-		}
+	return nullptr;
+}
 
-		return nullptr;
+static uint32_t connectAndAuthenticate(
+	net::TCPServer& server,
+	net::TCPClient& client,
+	const std::string& token)
+{
+	client.connectToServer();
+
+	auto clientConn = waitForClientMessage(client);
+	REQUIRE(clientConn != nullptr);
+	CHECK(clientConn->header.messageType == net::NEW_CONNECTION);
+	CHECK(client.isConnected());
+
+	auto serverConn = waitForServerMessage(server);
+	REQUIRE(serverConn != nullptr);
+	CHECK(serverConn->header.messageType == net::NEW_CONNECTION);
+	const uint32_t clientId = serverConn->fromID;
+
+	net::DataBuffer authBuf;
+	authBuf.addDataToBuffer(token);
+	client.sendMessage(std::make_shared<net::Message>(net::SERVER, net::AUTHENTICATION, authBuf));
+
+	auto authMsg = waitForServerMessage(server);
+	REQUIRE(authMsg != nullptr);
+	CHECK(authMsg->header.messageType == net::AUTHENTICATION);
+	CHECK(authMsg->fromID == clientId);
+
+	auto receivedBuf = authMsg->getBodyAsDataBuffer();
+	std::string receivedToken;
+	receivedBuf.getDataFromBuffer(&receivedToken);
+	CHECK(receivedToken == token);
+
+	server.setAuthenticated(clientId, true);
+	CHECK(server.isAuthenticated(clientId));
+
+	return clientId;
+}
+
+static void runEchoBroadcastAndReconnect(
+	uint16_t port,
+	std::optional<net::TLSServerConfig> serverTLS,
+	std::optional<net::TLSClientConfig> clientTLS,
+	std::optional<net::WebSocketServerConfig> serverWS = std::nullopt,
+	std::optional<net::WebSocketClientConfig> clientWS = std::nullopt)
+{
+	net::TCPServer server(1024);
+	if (serverWS)
+		server.addWebSocketListener("127.0.0.1", port, std::move(serverTLS), std::move(*serverWS));
+	else
+		server.addTCPListener("127.0.0.1", port, std::move(serverTLS));
+	server.start();
+
+	net::TCPClient clientA("127.0.0.1", port, clientTLS, clientWS);
+	net::TCPClient clientB("127.0.0.1", port, clientTLS, clientWS);
+
+	const uint32_t idA = connectAndAuthenticate(server, clientA, "token-A");
+	const uint32_t idB = connectAndAuthenticate(server, clientB, "token-B");
+	CHECK(idA != idB);
+	CHECK(server.getCountOfConnectedClients() == 2);
+
+	// 1) Round-trip echo with DataBuffer payload
+	{
+		net::DataBuffer payload;
+		payload.addDataToBuffer(std::string("hello networking"));
+		payload.addDataToBuffer(uint32_t{ 42 });
+		clientA.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
+
+		auto serverMsg = waitForServerMessage(server);
+		REQUIRE(serverMsg != nullptr);
+		CHECK(serverMsg->header.messageType == ECHO);
+		CHECK(serverMsg->fromID == idA);
+
+		auto reply = std::make_shared<net::Message>(idA, ECHO, serverMsg->getBodyAsDataBuffer());
+		server.sendMessage(reply);
+
+		auto clientReply = waitForClientMessage(clientA);
+		REQUIRE(clientReply != nullptr);
+		CHECK(clientReply->header.messageType == ECHO);
+
+		auto replyBuf = clientReply->getBodyAsDataBuffer();
+		std::string text;
+		uint32_t number = 0;
+		replyBuf.getDataFromBuffer(&text);
+		replyBuf.getDataFromBuffer(&number);
+		CHECK(text == "hello networking");
+		CHECK(number == 42);
 	}
 
-	uint32_t connectAndAuthenticate(
-		net::TCPServer& server,
-		net::TCPClient& client,
-		const std::string& token)
+	// 2) Broadcast with temporary initializer_list ignoreIDs
 	{
-		client.connectToServer();
+		net::DataBuffer bcastBuf;
+		bcastBuf.addDataToBuffer(std::string("broadcast-payload"));
+		server.broadcastMessage(std::make_shared<net::Message>(net::BROADCAST, BROADCAST_MSG, bcastBuf), { idA });
 
-		auto clientConn = waitForClientMessage(client);
-		REQUIRE(clientConn != nullptr);
-		CHECK(clientConn->header.messageType == net::NEW_CONNECTION);
-		CHECK(client.isConnected());
+		auto msgB = waitForClientMessage(clientB);
+		REQUIRE(msgB != nullptr);
+		CHECK(msgB->header.messageType == BROADCAST_MSG);
 
-		auto serverConn = waitForServerMessage(server);
-		REQUIRE(serverConn != nullptr);
-		CHECK(serverConn->header.messageType == net::NEW_CONNECTION);
-		const uint32_t clientId = serverConn->fromID;
+		auto bufB = msgB->getBodyAsDataBuffer();
+		std::string textB;
+		bufB.getDataFromBuffer(&textB);
+		CHECK(textB == "broadcast-payload");
 
-		net::DataBuffer authBuf;
-		authBuf.addDataToBuffer(token);
-		client.sendMessage(std::make_shared<net::Message>(net::SERVER, net::AUTHENTICATION, authBuf));
-
-		auto authMsg = waitForServerMessage(server);
-		REQUIRE(authMsg != nullptr);
-		CHECK(authMsg->header.messageType == net::AUTHENTICATION);
-		CHECK(authMsg->fromID == clientId);
-
-		auto receivedBuf = authMsg->getBodyAsDataBuffer();
-		std::string receivedToken;
-		receivedBuf.getDataFromBuffer(&receivedToken);
-		CHECK(receivedToken == token);
-
-		server.setAuthenticated(clientId, true);
-		CHECK(server.isAuthenticated(clientId));
-
-		return clientId;
+		// Direct PING to client A should arrive without a preceding broadcast
+		server.sendMessage(std::make_shared<net::Message>(idA, PING));
+		auto msgA = waitForClientMessage(clientA);
+		REQUIRE(msgA != nullptr);
+		CHECK(msgA->header.messageType == PING);
 	}
 
-	void runEchoBroadcastAndReconnect(
-		uint16_t port,
-		std::optional<net::TLSServerConfig> serverTLS,
-		std::optional<net::TLSClientConfig> clientTLS,
-		std::optional<net::WebSocketServerConfig> serverWS = std::nullopt,
-		std::optional<net::WebSocketClientConfig> clientWS = std::nullopt)
+	// 3) Interleaved burst of queued messages to both clients (exercises per-session out-queues)
 	{
-		net::TCPServer server(1024);
-		if (serverWS)
-			server.addWebSocketListener("127.0.0.1", port, std::move(serverTLS), std::move(*serverWS));
-		else
-			server.addTCPListener("127.0.0.1", port, std::move(serverTLS));
-		server.start();
-
-		net::TCPClient clientA("127.0.0.1", port, clientTLS, clientWS);
-		net::TCPClient clientB("127.0.0.1", port, clientTLS, clientWS);
-
-		const uint32_t idA = connectAndAuthenticate(server, clientA, "token-A");
-		const uint32_t idB = connectAndAuthenticate(server, clientB, "token-B");
-		CHECK(idA != idB);
-		CHECK(server.getCountOfConnectedClients() == 2);
-
-		// 1) Round-trip echo with DataBuffer payload
+		constexpr uint32_t kBurstCount = 20;
+		for (uint32_t i = 0; i < kBurstCount; ++i)
 		{
-			net::DataBuffer payload;
-			payload.addDataToBuffer(std::string("hello networking"));
-			payload.addDataToBuffer(uint32_t{ 42 });
-			clientA.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
+			net::DataBuffer bufA;
+			bufA.addDataToBuffer(i);
+			server.sendMessage(std::make_shared<net::Message>(idA, ECHO, bufA));
 
-			auto serverMsg = waitForServerMessage(server);
-			REQUIRE(serverMsg != nullptr);
-			CHECK(serverMsg->header.messageType == ECHO);
-			CHECK(serverMsg->fromID == idA);
-
-			auto reply = std::make_shared<net::Message>(idA, ECHO, serverMsg->getBodyAsDataBuffer());
-			server.sendMessage(reply);
-
-			auto clientReply = waitForClientMessage(clientA);
-			REQUIRE(clientReply != nullptr);
-			CHECK(clientReply->header.messageType == ECHO);
-
-			auto replyBuf = clientReply->getBodyAsDataBuffer();
-			std::string text;
-			uint32_t number = 0;
-			replyBuf.getDataFromBuffer(&text);
-			replyBuf.getDataFromBuffer(&number);
-			CHECK(text == "hello networking");
-			CHECK(number == 42);
+			net::DataBuffer bufB;
+			bufB.addDataToBuffer(i + 1000);
+			server.sendMessage(std::make_shared<net::Message>(idB, ECHO, bufB));
 		}
 
-		// 2) Broadcast with temporary initializer_list ignoreIDs
+		for (uint32_t i = 0; i < kBurstCount; ++i)
 		{
-			net::DataBuffer bcastBuf;
-			bcastBuf.addDataToBuffer(std::string("broadcast-payload"));
-			server.broadcastMessage(std::make_shared<net::Message>(net::BROADCAST, BROADCAST_MSG, bcastBuf), { idA });
+			auto mA = waitForClientMessage(clientA);
+			REQUIRE(mA != nullptr);
+			CHECK(mA->header.messageType == ECHO);
+			uint32_t valA = 0;
+			mA->getBodyAsDataBuffer().getDataFromBuffer(&valA);
+			CHECK(valA == i);
 
-			auto msgB = waitForClientMessage(clientB);
-			REQUIRE(msgB != nullptr);
-			CHECK(msgB->header.messageType == BROADCAST_MSG);
-
-			auto bufB = msgB->getBodyAsDataBuffer();
-			std::string textB;
-			bufB.getDataFromBuffer(&textB);
-			CHECK(textB == "broadcast-payload");
-
-			// Direct PING to client A should arrive without a preceding broadcast
-			server.sendMessage(std::make_shared<net::Message>(idA, PING));
-			auto msgA = waitForClientMessage(clientA);
-			REQUIRE(msgA != nullptr);
-			CHECK(msgA->header.messageType == PING);
+			auto mB = waitForClientMessage(clientB);
+			REQUIRE(mB != nullptr);
+			CHECK(mB->header.messageType == ECHO);
+			uint32_t valB = 0;
+			mB->getBodyAsDataBuffer().getDataFromBuffer(&valB);
+			CHECK(valB == i + 1000);
 		}
+	}
 
-		// 3) Interleaved burst of queued messages to both clients (exercises per-session out-queues)
-		{
-			constexpr uint32_t kBurstCount = 20;
-			for (uint32_t i = 0; i < kBurstCount; ++i)
-			{
-				net::DataBuffer bufA;
-				bufA.addDataToBuffer(i);
-				server.sendMessage(std::make_shared<net::Message>(idA, ECHO, bufA));
-
-				net::DataBuffer bufB;
-				bufB.addDataToBuffer(i + 1000);
-				server.sendMessage(std::make_shared<net::Message>(idB, ECHO, bufB));
-			}
-
-			for (uint32_t i = 0; i < kBurstCount; ++i)
-			{
-				auto mA = waitForClientMessage(clientA);
-				REQUIRE(mA != nullptr);
-				CHECK(mA->header.messageType == ECHO);
-				uint32_t valA = 0;
-				mA->getBodyAsDataBuffer().getDataFromBuffer(&valA);
-				CHECK(valA == i);
-
-				auto mB = waitForClientMessage(clientB);
-				REQUIRE(mB != nullptr);
-				CHECK(mB->header.messageType == ECHO);
-				uint32_t valB = 0;
-				mB->getBodyAsDataBuffer().getDataFromBuffer(&valB);
-				CHECK(valB == i + 1000);
-			}
-		}
-
-		// 4) Disconnect client A and verify both client and server notifications
-		{
-			clientA.stop();
-			CHECK_FALSE(clientA.isConnected());
-
-			auto clientClosedMsg = waitForClientMessage(clientA);
-			REQUIRE(clientClosedMsg != nullptr);
-			CHECK(clientClosedMsg->header.messageType == net::CONNECTION_CLOSED);
-
-			auto closedMsg = waitForServerMessage(server);
-			REQUIRE(closedMsg != nullptr);
-			CHECK(closedMsg->header.messageType == net::CONNECTION_CLOSED);
-			CHECK(closedMsg->fromID == idA);
-			CHECK(server.getCountOfConnectedClients() == 1);
-		}
-
-		// 5) Reconnect client A, re-authenticate, and exchange one more message
-		{
-			const uint32_t newIdA = connectAndAuthenticate(server, clientA, "token-A-reconnect");
-			CHECK(server.getCountOfConnectedClients() == 2);
-
-			net::DataBuffer payload;
-			payload.addDataToBuffer(std::string("after-reconnect"));
-			clientA.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
-
-			auto serverMsg = waitForServerMessage(server);
-			REQUIRE(serverMsg != nullptr);
-			CHECK(serverMsg->header.messageType == ECHO);
-			CHECK(serverMsg->fromID == newIdA);
-			server.sendMessage(std::make_shared<net::Message>(newIdA, ECHO, serverMsg->getBodyAsDataBuffer()));
-
-			auto clientReply = waitForClientMessage(clientA);
-			REQUIRE(clientReply != nullptr);
-			CHECK(clientReply->header.messageType == ECHO);
-
-			auto replyBuf = clientReply->getBodyAsDataBuffer();
-			std::string text;
-			replyBuf.getDataFromBuffer(&text);
-			CHECK(text == "after-reconnect");
-		}
-
-		// 6) Server-initiated disconnect of client B (exercises graceful TLS shutdown from server side)
-		{
-			server.disconnectClient(idB);
-
-			auto serverClosedMsg = waitForServerMessage(server);
-			REQUIRE(serverClosedMsg != nullptr);
-			CHECK(serverClosedMsg->header.messageType == net::CONNECTION_CLOSED);
-			CHECK(serverClosedMsg->fromID == idB);
-
-			auto clientClosedMsg = waitForClientMessage(clientB);
-			REQUIRE(clientClosedMsg != nullptr);
-			CHECK(clientClosedMsg->header.messageType == net::CONNECTION_CLOSED);
-			CHECK(server.getCountOfConnectedClients() == 1);
-		}
-
+	// 4) Disconnect client A and verify both client and server notifications
+	{
 		clientA.stop();
-		clientB.stop();
-		server.stop();
-	}
+		CHECK_FALSE(clientA.isConnected());
 
-	void runServerStopAndRestart(
-		uint16_t port,
-		std::optional<net::TLSServerConfig> serverTLS,
-		std::optional<net::TLSClientConfig> clientTLS,
-		std::optional<net::WebSocketServerConfig> serverWS = std::nullopt,
-		std::optional<net::WebSocketClientConfig> clientWS = std::nullopt)
-	{
-		net::TCPServer server(1024);
-		if (serverWS)
-			server.addWebSocketListener("127.0.0.1", port, std::move(serverTLS), std::move(*serverWS));
-		else
-			server.addTCPListener("127.0.0.1", port, std::move(serverTLS));
-		server.start();
+		auto clientClosedMsg = waitForClientMessage(clientA);
+		REQUIRE(clientClosedMsg != nullptr);
+		CHECK(clientClosedMsg->header.messageType == net::CONNECTION_CLOSED);
 
-		net::TCPClient client("127.0.0.1", port, clientTLS, clientWS);
-
-		// 1) Connect and echo on first run
-		{
-			const uint32_t id = connectAndAuthenticate(server, client, "run-1");
-			net::DataBuffer payload;
-			payload.addDataToBuffer(std::string("first-run"));
-			client.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
-
-			auto srvMsg = waitForServerMessage(server);
-			REQUIRE(srvMsg != nullptr);
-			CHECK(srvMsg->header.messageType == ECHO);
-			CHECK(srvMsg->fromID == id);
-			server.sendMessage(std::make_shared<net::Message>(id, ECHO, srvMsg->getBodyAsDataBuffer()));
-
-			auto reply = waitForClientMessage(client);
-			REQUIRE(reply != nullptr);
-			CHECK(reply->header.messageType == ECHO);
-		}
-
-		// 2) Stop server: client disconnects and port is closed
-		server.stop();
-		CHECK(server.getCountOfConnectedClients() == 0);
-		auto closedMsg = waitForClientMessage(client);
+		auto closedMsg = waitForServerMessage(server);
 		REQUIRE(closedMsg != nullptr);
 		CHECK(closedMsg->header.messageType == net::CONNECTION_CLOSED);
-
-		client.connectToServer();
-		auto unableMsg = waitForClientMessage(client);
-		REQUIRE(unableMsg != nullptr);
-		CHECK(unableMsg->header.messageType == net::UNABLE_TO_CONNECT);
-
-		// 3) Restart server and verify a new connection + echo works cleanly
-		server.start();
-		{
-			const uint32_t id = connectAndAuthenticate(server, client, "run-2");
-			net::DataBuffer payload;
-			payload.addDataToBuffer(std::string("second-run"));
-			client.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
-
-			auto srvMsg = waitForServerMessage(server);
-			REQUIRE(srvMsg != nullptr);
-			CHECK(srvMsg->header.messageType == ECHO);
-			CHECK(srvMsg->fromID == id);
-			server.sendMessage(std::make_shared<net::Message>(id, ECHO, srvMsg->getBodyAsDataBuffer()));
-
-			auto reply = waitForClientMessage(client);
-			REQUIRE(reply != nullptr);
-			CHECK(reply->header.messageType == ECHO);
-
-			auto buf = reply->getBodyAsDataBuffer();
-			std::string text;
-			buf.getDataFromBuffer(&text);
-			CHECK(text == "second-run");
-		}
-
-		client.stop();
-		server.stop();
+		CHECK(closedMsg->fromID == idA);
+		CHECK(server.getCountOfConnectedClients() == 1);
 	}
-} // namespace
+
+	// 5) Reconnect client A, re-authenticate, and exchange one more message
+	{
+		const uint32_t newIdA = connectAndAuthenticate(server, clientA, "token-A-reconnect");
+		CHECK(server.getCountOfConnectedClients() == 2);
+
+		net::DataBuffer payload;
+		payload.addDataToBuffer(std::string("after-reconnect"));
+		clientA.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
+
+		auto serverMsg = waitForServerMessage(server);
+		REQUIRE(serverMsg != nullptr);
+		CHECK(serverMsg->header.messageType == ECHO);
+		CHECK(serverMsg->fromID == newIdA);
+		server.sendMessage(std::make_shared<net::Message>(newIdA, ECHO, serverMsg->getBodyAsDataBuffer()));
+
+		auto clientReply = waitForClientMessage(clientA);
+		REQUIRE(clientReply != nullptr);
+		CHECK(clientReply->header.messageType == ECHO);
+
+		auto replyBuf = clientReply->getBodyAsDataBuffer();
+		std::string text;
+		replyBuf.getDataFromBuffer(&text);
+		CHECK(text == "after-reconnect");
+	}
+
+	// 6) Server-initiated disconnect of client B (exercises graceful shutdown from server side)
+	{
+		server.disconnectClient(idB);
+
+		auto serverClosedMsg = waitForServerMessage(server);
+		REQUIRE(serverClosedMsg != nullptr);
+		CHECK(serverClosedMsg->header.messageType == net::CONNECTION_CLOSED);
+		CHECK(serverClosedMsg->fromID == idB);
+
+		auto clientClosedMsg = waitForClientMessage(clientB);
+		REQUIRE(clientClosedMsg != nullptr);
+		CHECK(clientClosedMsg->header.messageType == net::CONNECTION_CLOSED);
+		CHECK(server.getCountOfConnectedClients() == 1);
+	}
+
+	clientA.stop();
+	clientB.stop();
+	server.stop();
+}
+
+static void runServerStopAndRestart(
+	uint16_t port,
+	std::optional<net::TLSServerConfig> serverTLS,
+	std::optional<net::TLSClientConfig> clientTLS,
+	std::optional<net::WebSocketServerConfig> serverWS = std::nullopt,
+	std::optional<net::WebSocketClientConfig> clientWS = std::nullopt)
+{
+	net::TCPServer server(1024);
+	if (serverWS)
+		server.addWebSocketListener("127.0.0.1", port, std::move(serverTLS), std::move(*serverWS));
+	else
+		server.addTCPListener("127.0.0.1", port, std::move(serverTLS));
+	server.start();
+
+	net::TCPClient client("127.0.0.1", port, clientTLS, clientWS);
+
+	// 1) Connect and echo on first run
+	{
+		const uint32_t id = connectAndAuthenticate(server, client, "run-1");
+		net::DataBuffer payload;
+		payload.addDataToBuffer(std::string("first-run"));
+		client.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
+
+		auto srvMsg = waitForServerMessage(server);
+		REQUIRE(srvMsg != nullptr);
+		CHECK(srvMsg->header.messageType == ECHO);
+		CHECK(srvMsg->fromID == id);
+		server.sendMessage(std::make_shared<net::Message>(id, ECHO, srvMsg->getBodyAsDataBuffer()));
+
+		auto reply = waitForClientMessage(client);
+		REQUIRE(reply != nullptr);
+		CHECK(reply->header.messageType == ECHO);
+	}
+
+	// 2) Stop server: client disconnects and port is closed
+	server.stop();
+	CHECK(server.getCountOfConnectedClients() == 0);
+	auto closedMsg = waitForClientMessage(client);
+	REQUIRE(closedMsg != nullptr);
+	CHECK(closedMsg->header.messageType == net::CONNECTION_CLOSED);
+
+	client.connectToServer();
+	auto unableMsg = waitForClientMessage(client);
+	REQUIRE(unableMsg != nullptr);
+	CHECK(unableMsg->header.messageType == net::UNABLE_TO_CONNECT);
+
+	// 3) Restart server and verify a new connection + echo works cleanly
+	server.start();
+	{
+		const uint32_t id = connectAndAuthenticate(server, client, "run-2");
+		net::DataBuffer payload;
+		payload.addDataToBuffer(std::string("second-run"));
+		client.sendMessage(std::make_shared<net::Message>(net::SERVER, ECHO, payload));
+
+		auto srvMsg = waitForServerMessage(server);
+		REQUIRE(srvMsg != nullptr);
+		CHECK(srvMsg->header.messageType == ECHO);
+		CHECK(srvMsg->fromID == id);
+		server.sendMessage(std::make_shared<net::Message>(id, ECHO, srvMsg->getBodyAsDataBuffer()));
+
+		auto reply = waitForClientMessage(client);
+		REQUIRE(reply != nullptr);
+		CHECK(reply->header.messageType == ECHO);
+
+		auto buf = reply->getBodyAsDataBuffer();
+		std::string text;
+		buf.getDataFromBuffer(&text);
+		CHECK(text == "second-run");
+	}
+
+	client.stop();
+	server.stop();
+}
+
+TEST_CASE("DataBuffer round-trips empty and non-empty vectors")
+{
+	net::DataBuffer buf;
+	const std::vector<uint32_t> emptyVec;
+	const std::vector<uint32_t> values{ 1, 2, 3 };
+	const std::vector<std::string> emptyStrings;
+	buf.addDataToBuffer(emptyVec);
+	buf.addDataToBuffer(values);
+	buf.addDataToBuffer(emptyStrings);
+
+	std::vector<uint32_t> outEmpty{ 99 };
+	std::vector<uint32_t> outValues;
+	std::vector<std::string> outStrings{ "stale" };
+	buf.getDataFromBuffer(&outEmpty);
+	buf.getDataFromBuffer(&outValues);
+	buf.getDataFromBuffer(&outStrings);
+
+	CHECK(outEmpty.empty());
+	CHECK(outValues == values);
+	CHECK(outStrings.empty());
+}
 
 TEST_CASE("Invalid server IP throws std::invalid_argument")
 {

@@ -6,8 +6,6 @@
 #include "TCPSession.hpp"
 #include "WebSocketSession.hpp"
 
-using namespace net;
-
 net::TCPClient::TCPClient(
 	std::string ipAddress,
 	uint16_t port,
@@ -63,7 +61,7 @@ void net::TCPClient::stopImpl()
 		std::scoped_lock lock(m_sessionMutex);
 		activeSession = m_session;
 	}
-	if (activeSession && activeSession->needsGracefulDisconnect() && m_thread.joinable())
+	if (activeSession && activeSession->needsGracefulDisconnect() && activeSession->isConnected() && m_thread.joinable())
 	{
 		auto shutdownDone = std::make_shared<std::promise<void>>();
 		auto future = shutdownDone->get_future();
@@ -98,12 +96,12 @@ size_t net::TCPClient::getMessageCount() const
 	return m_inMessages.size();
 }
 
-std::shared_ptr<Message> net::TCPClient::getFirstMessage()
+std::shared_ptr<net::Message> net::TCPClient::getFirstMessage()
 {
 	return m_inMessages.front();
 }
 
-std::shared_ptr<Message> net::TCPClient::getAndRemoveFirstMessage()
+std::shared_ptr<net::Message> net::TCPClient::getAndRemoveFirstMessage()
 {
 	return m_inMessages.getAndRemoveFirstElement();
 }
@@ -126,6 +124,7 @@ void net::TCPClient::sendMessage(std::shared_ptr<Message> message)
 bool net::TCPClient::isConnected() const
 {
 	std::scoped_lock lock(m_sessionMutex);
+
 	return m_session && m_session->isConnected();
 }
 
@@ -330,7 +329,7 @@ void net::TCPClient::sendMessage()
 			if (ec)
 			{
 				if (!session->isNormalDisconnect(ec))
-					std::cout << "Error occured while writing message ... closing socket: " << formatTLSError(ec) << std::endl;
+					std::cout << "Error occurred while writing message ... closing socket: " << formatTLSError(ec) << std::endl;
 				m_outMessages.clear();
 				disconnect();
 
@@ -344,7 +343,7 @@ void net::TCPClient::sendMessage()
 
 void net::TCPClient::pushSystemMessage(net::SystemMessages messageType)
 {
-	auto disconnectMessage = std::make_shared<ServerMessage>();
-	disconnectMessage->header.messageType = messageType;
-	m_inMessages.pushBack(disconnectMessage);
+	auto message = std::make_shared<Message>();
+	message->header.messageType = messageType;
+	m_inMessages.pushBack(std::move(message));
 }

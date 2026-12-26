@@ -3,19 +3,19 @@
 #include <vector>
 #include <type_traits>
 #include <cstddef>
-#include <cassert>
 #include <cstring>
 #include <string>
 #include <stdexcept>
 
 namespace net
 {
-	static bool memcpy_secure(void* dest, size_t destSize, const void* source, size_t size)
+	inline bool memcpy_secure(void* dest, size_t destSize, const void* source, size_t size)
 	{
 		if (!dest || !source || destSize < size)
 			return false;
 
 		std::memcpy(dest, source, size);
+
 		return true;
 	}
 
@@ -135,8 +135,8 @@ namespace net
 				throw std::runtime_error("Tried to read over buffer end");
 
 			const size_t dataBytecount = static_cast<size_t>(vectorSize) * sizeof(T);
-			outData->assign(vectorSize, T{});
-			if (!memcpy_secure(outData->data(), dataBytecount, m_current, dataBytecount))
+			outData->assign(static_cast<size_t>(vectorSize), T{});
+			if (dataBytecount > 0 && !memcpy_secure(outData->data(), dataBytecount, m_current, dataBytecount))
 				throw std::runtime_error("Tried to read over buffer end");
 
 			m_bytesRemaining -= dataBytecount;
@@ -216,7 +216,7 @@ namespace net
 		template <typename Messagetype>
 		Message(uint32_t toID, Messagetype messageType, const std::string& dataStr) 
 		{
-			init(toID, messageType, dataStr.c_str(), dataStr.size() + 1);
+			init(toID, messageType, dataStr.c_str(), static_cast<uint32_t>(dataStr.size() + 1));
 		}
 
 		template <typename Messagetype>

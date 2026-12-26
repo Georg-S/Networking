@@ -35,7 +35,6 @@ namespace net
 			std::shared_ptr<Message> message,
 			CompletionHandler handler) override;
 
-		void disconnect() override;
 		void asyncDisconnect(
 			boost::asio::io_context& context,
 			std::chrono::milliseconds timeout = std::chrono::milliseconds(500),

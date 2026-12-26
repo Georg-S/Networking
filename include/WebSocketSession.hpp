@@ -19,13 +19,13 @@ namespace net
 			tcp::socket socket,
 			const WebSocketServerConfig& config,
 			uint32_t maxFrameBodySize,
-			uint32_t id = 0);
+			uint32_t id = SERVER);
 		WebSocketSession(
 			tcp::socket socket,
 			boost::asio::ssl::context& sslContext,
 			const WebSocketServerConfig& config,
 			uint32_t maxFrameBodySize,
-			uint32_t id = 0);
+			uint32_t id = SERVER);
 
 		// Client-side constructors (socket not yet connected)
 		WebSocketSession(
@@ -60,7 +60,6 @@ namespace net
 			std::shared_ptr<Message> message,
 			CompletionHandler handler) override;
 
-		void disconnect() override;
 		void asyncDisconnect(
 			boost::asio::io_context& context,
 			std::chrono::milliseconds timeout = std::chrono::milliseconds(500),

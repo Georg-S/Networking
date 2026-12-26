@@ -5,6 +5,17 @@ net::ISession::ISession(uint32_t id)
 {
 }
 
+void net::ISession::disconnect()
+{
+	m_connected.store(false);
+	auto& socket = lowestLayer();
+	if (socket.is_open())
+	{
+		boost::system::error_code ec;
+		socket.close(ec);
+	}
+}
+
 bool net::ISession::isConnected() const
 {
 	return m_connected.load();

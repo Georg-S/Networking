@@ -49,8 +49,7 @@ static X509Ptr createCertificate(
 	long serial,
 	X509* issuerCert,
 	EVP_PKEY* issuerKey,
-	const std::vector<std::pair<int, const char*>>& extensions,
-	const EVP_MD* signDigest = nullptr)
+	const std::vector<std::pair<int, const char*>>& extensions)
 {
 	X509Ptr cert(X509_new());
 	requireCertOp(cert != nullptr, "X509_new failed");
@@ -70,7 +69,7 @@ static X509Ptr createCertificate(
 	for (const auto& [nid, value] : extensions)
 		addExtension(cert.get(), issuerCert, nid, value);
 
-	requireCertOp(X509_sign(cert.get(), issuerKey ? issuerKey : subjectKey, signDigest) > 0, "X509_sign failed");
+	requireCertOp(X509_sign(cert.get(), issuerKey ? issuerKey : subjectKey, nullptr) > 0, "X509_sign failed");
 
 	return cert;
 }

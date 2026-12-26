@@ -60,7 +60,7 @@ namespace net
 			std::shared_ptr<Message> message,
 			CompletionHandler handler) = 0;
 
-		virtual void disconnect() = 0;
+		virtual void disconnect();
 		virtual void asyncDisconnect(
 			boost::asio::io_context& context,
 			std::chrono::milliseconds timeout = std::chrono::milliseconds(500),

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <stdexcept>
 
 #include "TCPSession.hpp"
 #include "WebSocketSession.hpp"
@@ -138,6 +139,8 @@ bool net::TCPServer::isCurrentRunID(uint64_t runID) const
 
 bool net::TCPServer::isTLSEnabled() const
 {
+	std::scoped_lock lock(m_lifecycleMutex);
+
 	return !m_sslContexts.empty();
 }
 
@@ -161,6 +164,7 @@ void net::TCPServer::setAuthenticationTimeout(std::optional<std::chrono::millise
 size_t net::TCPServer::getCountOfConnectedClients() const
 {
 	std::scoped_lock lock(m_sessionMutex);
+
 	return m_sessions.size();
 }
 
@@ -214,22 +218,21 @@ void net::TCPServer::broadcastMessage(std::shared_ptr<Message> message, std::ini
 			if (session->enqueueOutMessage(std::move(newMessage)))
 				writeNextMessage(session);
 		}
-	}
-	);
+	});
 }
 
 void net::TCPServer::disconnectClient(uint32_t id)
 {
 	std::scoped_lock lock(m_sessionMutex);
-	if (m_sessions.count(id))
-		disconnectSession(m_sessions[id]);
+	if (auto it = m_sessions.find(id); it != m_sessions.end())
+		disconnectSession(it->second);
 }
 
 bool net::TCPServer::isAuthenticated(uint32_t id) const
 {
 	std::scoped_lock lock(m_sessionMutex);
-	if (m_sessions.count(id))
-		return m_sessions.at(id)->isAuthenticated();
+	if (auto it = m_sessions.find(id); it != m_sessions.end())
+		return it->second->isAuthenticated();
 
 	return false;
 }
@@ -237,8 +240,8 @@ bool net::TCPServer::isAuthenticated(uint32_t id) const
 void net::TCPServer::setAuthenticated(uint32_t id, bool value)
 {
 	std::scoped_lock lock(m_sessionMutex);
-	if (m_sessions.count(id))
-		m_sessions[id]->setAuthenticated(value);
+	if (auto it = m_sessions.find(id); it != m_sessions.end())
+		it->second->setAuthenticated(value);
 }
 
 void net::TCPServer::enqueueMessage(std::shared_ptr<Message> message)
@@ -291,7 +294,7 @@ void net::TCPServer::writeNextMessage(std::shared_ptr<ISession> session)
 		if (ec)
 		{
 			if (!session->isNormalDisconnect(ec))
-				std::cout << "Error occured while writing message ... closing session: " << formatTLSError(ec) << std::endl;
+				std::cout << "Error occurred while writing message ... closing session: " << formatTLSError(ec) << std::endl;
 			session->clearOutMessages();
 			disconnectSession(session);
 
@@ -309,15 +312,15 @@ std::shared_ptr<net::ISession> net::TCPServer::createSessionForListener(const Li
 	{
 		const uint32_t maxBodySize = m_messageSizeLimits.getMaxConfiguredBodySize();
 		if (listener.sslContext)
-			return std::make_shared<WebSocketSession>(std::move(socket), *listener.sslContext, listener.wsConfig, maxBodySize, 0);
+			return std::make_shared<WebSocketSession>(std::move(socket), *listener.sslContext, listener.wsConfig, maxBodySize);
 
-		return std::make_shared<WebSocketSession>(std::move(socket), listener.wsConfig, maxBodySize, 0);
+		return std::make_shared<WebSocketSession>(std::move(socket), listener.wsConfig, maxBodySize);
 	}
 
 	if (listener.sslContext)
-		return std::make_shared<TCPSession>(std::move(socket), *listener.sslContext, SessionRole::Server, 0);
+		return std::make_shared<TCPSession>(std::move(socket), *listener.sslContext, SessionRole::Server);
 
-	return std::make_shared<TCPSession>(std::move(socket), SessionRole::Server, 0);
+	return std::make_shared<TCPSession>(std::move(socket), SessionRole::Server);
 }
 
 void net::TCPServer::acceptConnection(Listener& listener)

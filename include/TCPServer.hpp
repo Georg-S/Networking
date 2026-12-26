@@ -1,17 +1,17 @@
 #pragma once
 #include <atomic>
-#include <optional>
-#include <memory>
+#include <chrono>
+#include <initializer_list>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <string>
-#include <mutex>
 #include <thread>
-#include <chrono>
+#include <type_traits>
 #include <vector>
 #include <boost/asio.hpp>
-#include <boost/asio/ts/buffer.hpp>
-#include <boost/asio/ts/internet.hpp>
 
 #include "ISession.hpp"
 #include "Message.hpp"
@@ -104,7 +104,7 @@ namespace net
 		static constexpr auto DefaultAuthenticationTimeout = std::chrono::seconds(10);
 		mutable std::mutex m_sessionMutex;
 		// Synchronizes start() / stop() / add*Listener() so that the io thread can only be joined once
-		std::mutex m_lifecycleMutex;
+		mutable std::mutex m_lifecycleMutex;
 		std::vector<std::unique_ptr<boost::asio::ssl::context>> m_sslContexts; // Declared before m_context so contexts outlive all SSL sessions
 		boost::asio::io_context m_context;
 		std::vector<std::unique_ptr<Listener>> m_listeners;

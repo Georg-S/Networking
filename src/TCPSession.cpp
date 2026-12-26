@@ -53,7 +53,8 @@ void net::TCPSession::asyncHandshake(
 {
 	if (!isTLS())
 	{
-		handler({});
+		if (handler)
+			handler({});
 
 		return;
 	}
@@ -161,17 +162,6 @@ void net::TCPSession::asyncWriteMessage(
 				handler(ec);
 			});
 	}, m_stream);
-}
-
-void net::TCPSession::disconnect()
-{
-	m_connected.store(false);
-	auto& socket = lowestLayer();
-	if (socket.is_open())
-	{
-		boost::system::error_code ec;
-		socket.close(ec);
-	}
 }
 
 void net::TCPSession::asyncDisconnect(

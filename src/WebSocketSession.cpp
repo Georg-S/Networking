@@ -416,17 +416,6 @@ void net::WebSocketSession::asyncWriteMessage(
 	}, m_impl->stream);
 }
 
-void net::WebSocketSession::disconnect()
-{
-	m_connected.store(false);
-	auto& socket = lowestLayer();
-	if (socket.is_open())
-	{
-		boost::system::error_code ec;
-		socket.close(ec);
-	}
-}
-
 void net::WebSocketSession::asyncDisconnect(
 	boost::asio::io_context& context,
 	std::chrono::milliseconds timeout,
