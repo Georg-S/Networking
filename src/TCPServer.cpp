@@ -4,6 +4,7 @@
 #include <iostream>
 
 #include "TCPSession.hpp"
+#include "WebSocketSession.hpp"
 
 net::TCPServer::TCPServer(uint32_t authenticationMessageMaxSize)
 {
@@ -23,6 +24,25 @@ net::TCPServer::~TCPServer()
 
 void net::TCPServer::addTCPListener(std::string ip, uint16_t port, std::optional<TLSServerConfig> tlsConfig)
 {
+	addListener(std::move(ip), port, TransportProtocol::TCP, std::move(tlsConfig), {});
+}
+
+void net::TCPServer::addWebSocketListener(
+	std::string ip,
+	uint16_t port,
+	std::optional<TLSServerConfig> tlsConfig,
+	WebSocketServerConfig wsConfig)
+{
+	addListener(std::move(ip), port, TransportProtocol::WebSocket, std::move(tlsConfig), std::move(wsConfig));
+}
+
+void net::TCPServer::addListener(
+	std::string ip,
+	uint16_t port,
+	TransportProtocol protocol,
+	std::optional<TLSServerConfig> tlsConfig,
+	WebSocketServerConfig wsConfig)
+{
 	std::scoped_lock lock(m_lifecycleMutex);
 	if (m_thread.joinable())
 		throw std::logic_error("Cannot add listener while TCPServer is running");
@@ -35,7 +55,8 @@ void net::TCPServer::addTCPListener(std::string ip, uint16_t port, std::optional
 
 	auto listener = std::make_unique<Listener>();
 	listener->endpoint = tcp::endpoint(address, port);
-	listener->protocol = TransportProtocol::TCP;
+	listener->protocol = protocol;
+	listener->wsConfig = std::move(wsConfig);
 
 	if (tlsConfig)
 	{
@@ -284,6 +305,15 @@ void net::TCPServer::writeNextMessage(std::shared_ptr<ISession> session)
 
 std::shared_ptr<net::ISession> net::TCPServer::createSessionForListener(const Listener& listener, tcp::socket socket)
 {
+	if (listener.protocol == TransportProtocol::WebSocket)
+	{
+		const uint32_t maxBodySize = m_messageSizeLimits.getMaxConfiguredBodySize();
+		if (listener.sslContext)
+			return std::make_shared<WebSocketSession>(std::move(socket), *listener.sslContext, listener.wsConfig, maxBodySize, 0);
+
+		return std::make_shared<WebSocketSession>(std::move(socket), listener.wsConfig, maxBodySize, 0);
+	}
+
 	if (listener.sslContext)
 		return std::make_shared<TCPSession>(std::move(socket), *listener.sslContext, SessionRole::Server, 0);
 

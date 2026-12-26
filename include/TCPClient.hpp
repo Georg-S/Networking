@@ -15,6 +15,7 @@
 #include "ThreadSafeQueue.hpp"
 #include "TLSConfig.hpp"
 #include "Utility.hpp"
+#include "WebSocketConfig.hpp"
 
 namespace net
 {
@@ -23,7 +24,11 @@ namespace net
 	class TCPClient
 	{
 	public:
-		TCPClient(std::string ipAddress, uint16_t port, std::optional<TLSClientConfig> tlsConfig = std::nullopt);
+		TCPClient(
+			std::string ipAddress,
+			uint16_t port,
+			std::optional<TLSClientConfig> tlsConfig = std::nullopt,
+			std::optional<WebSocketClientConfig> wsConfig = std::nullopt);
 		TCPClient(const TCPClient&) = delete;
 		TCPClient& operator=(const TCPClient&) = delete;
 		virtual ~TCPClient();
@@ -32,6 +37,7 @@ namespace net
 		void connectToServer(); 
 		void stop();
 		bool isTLSEnabled() const;
+		bool isWebSocketEnabled() const;
 		/// Set the default maximum allowed body size for incoming messages (bytes)
 		void setMaxMessageBodySize(uint32_t maxBodySize);
 		/// Override the maximum allowed body size for a specific message type (bytes)
@@ -66,6 +72,7 @@ namespace net
 		std::string m_ip;
 		std::thread m_thread;
 		uint16_t m_port;
+		std::optional<WebSocketClientConfig> m_wsConfig;
 		MessageSizeLimits m_messageSizeLimits;
 		std::unique_ptr<boost::asio::ssl::context> m_sslContext; // Declared before m_context so it outlives all SSL sessions
 		boost::asio::io_context m_context;

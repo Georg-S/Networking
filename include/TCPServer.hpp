@@ -18,6 +18,7 @@
 #include "ThreadSafeQueue.hpp"
 #include "TLSConfig.hpp"
 #include "Utility.hpp"
+#include "WebSocketConfig.hpp"
 
 namespace net
 {
@@ -25,7 +26,8 @@ namespace net
 
 	enum class TransportProtocol
 	{
-		TCP
+		TCP,
+		WebSocket
 	};
 
 	class TCPServer
@@ -38,6 +40,12 @@ namespace net
 		virtual ~TCPServer();
 		/// Adds a TCP (plain or TLS) listener. Must be called while the server is stopped.
 		void addTCPListener(std::string ip, uint16_t port, std::optional<TLSServerConfig> tlsConfig = std::nullopt);
+		/// Adds a WebSocket (ws:// or wss://) listener. Must be called while the server is stopped.
+		void addWebSocketListener(
+			std::string ip,
+			uint16_t port,
+			std::optional<TLSServerConfig> tlsConfig = std::nullopt,
+			WebSocketServerConfig wsConfig = {});
 		void start();
 		void stop();
 		bool isTLSEnabled() const;
@@ -69,9 +77,16 @@ namespace net
 			tcp::endpoint endpoint;
 			TransportProtocol protocol = TransportProtocol::TCP;
 			boost::asio::ssl::context* sslContext = nullptr; // Non-owning; owned by m_sslContexts
+			WebSocketServerConfig wsConfig;
 			std::unique_ptr<tcp::acceptor> acceptor;
 		};
 
+		void addListener(
+			std::string ip,
+			uint16_t port,
+			TransportProtocol protocol,
+			std::optional<TLSServerConfig> tlsConfig,
+			WebSocketServerConfig wsConfig);
 		void closeAndResetAcceptors();
 		std::shared_ptr<ISession> createSessionForListener(const Listener& listener, tcp::socket socket);
 		void enqueueMessage(std::shared_ptr<Message> message);

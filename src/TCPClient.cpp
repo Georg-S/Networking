@@ -4,12 +4,18 @@
 #include <iostream>
 
 #include "TCPSession.hpp"
+#include "WebSocketSession.hpp"
 
 using namespace net;
 
-net::TCPClient::TCPClient(std::string ipAddress, uint16_t port, std::optional<TLSClientConfig> tlsConfig)
+net::TCPClient::TCPClient(
+	std::string ipAddress,
+	uint16_t port,
+	std::optional<TLSClientConfig> tlsConfig,
+	std::optional<WebSocketClientConfig> wsConfig)
 	: m_ip(std::move(ipAddress))
 	, m_port(port)
+	, m_wsConfig(std::move(wsConfig))
 {
 	if (tlsConfig)
 		m_sslContext = createClientSSLContext(*tlsConfig);
@@ -38,6 +44,11 @@ void net::TCPClient::stop()
 bool net::TCPClient::isTLSEnabled() const
 {
 	return m_sslContext != nullptr;
+}
+
+bool net::TCPClient::isWebSocketEnabled() const
+{
+	return m_wsConfig.has_value();
 }
 
 void net::TCPClient::setMaxMessageBodySize(uint32_t maxBodySize)
@@ -120,9 +131,22 @@ bool net::TCPClient::isConnected() const
 
 void net::TCPClient::connect()
 {
-	std::shared_ptr<ISession> session = m_sslContext
-		? std::make_shared<TCPSession>(tcp::socket(m_context), *m_sslContext, SessionRole::Client)
-		: std::make_shared<TCPSession>(tcp::socket(m_context), SessionRole::Client);
+	std::shared_ptr<ISession> session;
+	if (m_wsConfig)
+	{
+		const std::string hostHeader = (m_ip.find(':') != std::string::npos ? ("[" + m_ip + "]") : m_ip)
+			+ ":" + std::to_string(m_port);
+		const uint32_t maxBodySize = m_messageSizeLimits.getMaxConfiguredBodySize();
+		session = m_sslContext
+			? std::make_shared<WebSocketSession>(tcp::socket(m_context), *m_sslContext, hostHeader, *m_wsConfig, maxBodySize)
+			: std::make_shared<WebSocketSession>(tcp::socket(m_context), hostHeader, *m_wsConfig, maxBodySize);
+	}
+	else
+	{
+		session = m_sslContext
+			? std::make_shared<TCPSession>(tcp::socket(m_context), *m_sslContext, SessionRole::Client)
+			: std::make_shared<TCPSession>(tcp::socket(m_context), SessionRole::Client);
+	}
 	auto resolver = std::make_shared<tcp::resolver>(m_context);
 	const uint64_t connectionID = m_connectionID;
 
